@@ -276,7 +276,7 @@ class PromptRegressionTests(unittest.TestCase):
         # cron (не через ai-agent-cli и не через procd, который сам передаёт env),
         # обязаны сами экспортировать PYTHONPATH — иначе cron роняет их с
         # ModuleNotFoundError ещё до входа в код, а последствия неотличимы от
-        # "cron не сработал" (см. ai-agent-log-monitor/ai-agent-metrics-sample).
+        # "cron не сработал" (см. ai-agent-log-monitor).
         root = Path(__file__).resolve().parents[1]
         installer = (root / "install.sh").read_text(encoding="utf-8")
         cron_lines = [line for line in installer.splitlines() if line.strip().startswith(("*", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9")) and "/usr/bin/" in line]

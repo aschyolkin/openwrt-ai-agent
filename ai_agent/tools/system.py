@@ -8,25 +8,40 @@ from pathlib import Path
 from typing import Any
 
 from ..command import first_executable
-from ..metrics import cpu_temperatures, cpu_usage_percent, sample_current_metrics
+from ..errors import AgentError
+from ..metrics import cpu_temperatures, cpu_usage_percent
 from ..redaction import redact_log_network_data
 from ..registry import tool
+from ..storage.audit import read_page
 from .common import EMPTY_OBJECT
 
-METRIC_DIRECTION = {
-    "cpu_percent": "high_bad",
-    "mem_available_percent": "low_bad",
-    "conntrack_count": "high_bad",
-    "wan_latency_ms": "high_bad",
-    "packet_loss_percent": "high_bad",
-    "lan_client_count": "neutral",
+# Значения берутся из VictoriaMetrics (job "tula", node-exporter + собственные
+# textfile-метрики router-metrics-collector, см. monitoring/README.md), не из
+# локального сэмплера агента — та же история, что уже питает дашборды/алерты
+# Grafana, без дублирующего /var/lib/ai-agent/metrics.sqlite.
+METRIC_QUERIES: dict[str, dict[str, str]] = {
+    "cpu_percent": {
+        "current": '100 - avg(rate(node_cpu_seconds_total{instance="tula",mode="idle"}[5m])) * 100',
+        "direction": "high_bad",
+    },
+    "mem_available_percent": {
+        "current": '100 * node_memory_MemAvailable_bytes{instance="tula"} / node_memory_MemTotal_bytes{instance="tula"}',
+        "direction": "low_bad",
+    },
+    "conntrack_count": {
+        "current": 'node_nf_conntrack_entries{instance="tula"}',
+        "direction": "high_bad",
+    },
+    "lan_client_count": {
+        "current": 'lan_dhcp_leases{instance="tula"}',
+        "direction": "neutral",
+    },
 }
 MIN_SAMPLES_FOR_BASELINE = 20
 
 
-def _percentile(sorted_values: list[float], pct: float) -> float:
-    index = round(pct / 100 * (len(sorted_values) - 1))
-    return sorted_values[index]
+def _percentile_query(base_expr: str, pct: float, days: int) -> str:
+    return f"quantile_over_time({pct / 100}, ({base_expr})[{days}d:1m])"
 
 
 @tool(
@@ -123,48 +138,25 @@ def backup_list(context, arguments: dict[str, Any]) -> dict[str, Any]:
     sensitivity="medium",
 )
 def agent_audit_log(context, arguments: dict[str, Any]) -> dict[str, Any]:
-    path = Path(context.config.audit_path)
-    entries: list[dict[str, Any]] = []
-    if path.is_file():
-        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                entries.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
-    entries.sort(key=lambda entry: entry.get("ts", 0), reverse=True)
-    for entry in entries:
-        ts = entry.get("ts")
-        if isinstance(ts, (int, float)):
-            entry["time"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
-    contains = str(arguments.get("contains", ""))
-    if contains:
-        needle = contains.casefold()
-        entries = [entry for entry in entries if needle in json.dumps(entry, ensure_ascii=False).casefold()]
-    offset = int(arguments.get("offset", 0))
-    limit = int(arguments.get("limit", 100))
-    page = entries[offset:offset + limit]
-    next_offset = offset + len(page)
-    return {
-        "entries": page, "total": len(entries), "offset": offset,
-        "next_offset": next_offset if next_offset < len(entries) else None,
-        "note": "Только действия самого агента (plan/confirm/apply/verify/rollback). Ручные изменения по SSH сюда не попадают.",
-    }
+    result = read_page(
+        context.config.audit_path, str(arguments.get("contains", "")),
+        int(arguments.get("offset", 0)), int(arguments.get("limit", 100)),
+    )
+    result["note"] = "Только действия самого агента (plan/confirm/apply/verify/rollback). Ручные изменения по SSH сюда не попадают."
+    return result
 
 
 @tool(
     name="sys_baseline_compare",
     description=(
-        "Сравнить текущее значение метрики (CPU/память/conntrack/WAN-задержка/packet loss/"
-        "число клиентов LAN) с историческим baseline за последние N дней — чтобы понять, "
-        "нормальное это значение или аномальное для этого роутера."
+        "Сравнить текущее значение метрики (CPU/память/conntrack/число клиентов LAN) с "
+        "историческим baseline за последние N дней (данные из VictoriaMetrics) — чтобы "
+        "понять, нормальное это значение или аномальное для этого роутера."
     ),
     parameters={
         "type": "object",
         "properties": {
-            "metric": {"type": "string", "enum": list(METRIC_DIRECTION)},
+            "metric": {"type": "string", "enum": list(METRIC_QUERIES)},
             "days_of_history": {"type": "integer", "minimum": 1, "maximum": 30},
         },
         "required": ["metric"],
@@ -173,19 +165,37 @@ def agent_audit_log(context, arguments: dict[str, Any]) -> dict[str, Any]:
 )
 def sys_baseline_compare(context, arguments: dict[str, Any]) -> dict[str, Any]:
     metric = arguments["metric"]
+    spec = METRIC_QUERIES[metric]
+    base_expr = spec["current"]
     days = int(arguments.get("days_of_history", 7))
-    since = int(time.time()) - days * 86400
-    history = context.metrics.recent_samples(metric, since)
-    current = sample_current_metrics().get(metric)
-    if len(history) < MIN_SAMPLES_FOR_BASELINE:
+    vm = context.victoriametrics
+    try:
+        current = vm.instant_query(base_expr)
+        sample_count = vm.instant_query(f"count_over_time(({base_expr})[{days}d:1m])")
+    except AgentError as exc:
+        return exc.to_dict()
+    sample_count = int(sample_count) if sample_count is not None else 0
+    if sample_count < MIN_SAMPLES_FOR_BASELINE:
         return {
             "metric": metric, "status": "insufficient_data",
-            "sample_count": len(history), "current": current,
-            "interpretation": "Недостаточно накопленных сэмплов для baseline — не делай вывод о норме/аномалии по одному текущему значению.",
+            "sample_count": sample_count, "current": current,
+            "interpretation": "Недостаточно накопленных сэмплов в VictoriaMetrics для baseline — не делай вывод о норме/аномалии по одному текущему значению.",
         }
-    sorted_history = sorted(history)
-    p5, p50, p95 = _percentile(sorted_history, 5), _percentile(sorted_history, 50), _percentile(sorted_history, 95)
-    direction = METRIC_DIRECTION[metric]
+    try:
+        p5 = vm.instant_query(_percentile_query(base_expr, 5, days))
+        p50 = vm.instant_query(_percentile_query(base_expr, 50, days))
+        p95 = vm.instant_query(_percentile_query(base_expr, 95, days))
+        minimum = vm.instant_query(f"min_over_time(({base_expr})[{days}d:1m])")
+        maximum = vm.instant_query(f"max_over_time(({base_expr})[{days}d:1m])")
+    except AgentError as exc:
+        return exc.to_dict()
+    if None in (p5, p50, p95):
+        return {
+            "metric": metric, "status": "insufficient_data",
+            "sample_count": sample_count, "current": current,
+            "interpretation": "VictoriaMetrics не вернула перцентили для этого диапазона — не делай вывод о норме/аномалии.",
+        }
+    direction = spec["direction"]
     if current is None:
         anomalous = False
     elif direction == "high_bad":
@@ -195,8 +205,8 @@ def sys_baseline_compare(context, arguments: dict[str, Any]) -> dict[str, Any]:
     else:
         anomalous = current < p5 or current > p95
     return {
-        "metric": metric, "status": "ok", "current": current, "sample_count": len(history),
-        "baseline": {"p5": p5, "p50": p50, "p95": p95, "min": sorted_history[0], "max": sorted_history[-1]},
+        "metric": metric, "status": "ok", "current": current, "sample_count": sample_count,
+        "baseline": {"p5": p5, "p50": p50, "p95": p95, "min": minimum, "max": maximum},
         "anomalous": anomalous,
         "interpretation": "Baseline — эмпирический диапазон наблюдений, не жёсткий порог. Единичный выход за p95 — повод присмотреться, не готовый диагноз.",
     }

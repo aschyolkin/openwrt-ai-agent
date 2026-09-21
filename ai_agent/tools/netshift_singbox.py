@@ -103,6 +103,8 @@ def netshift_config_show(context, arguments: dict[str, Any]) -> dict[str, Any]:
         sections.append({
             "name": name,
             "enabled": str(values.get("enabled", "1")) != "0",
+            "connection_type": values.get("connection_type"),
+            "interface": values.get("interface"),
             "user_domain_list_type": values.get("user_domain_list_type"),
             "user_subnet_list_type": values.get("user_subnet_list_type"),
             "user_domain_count": len([line for line in domains if line.strip()]),

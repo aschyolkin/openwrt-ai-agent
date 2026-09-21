@@ -7,6 +7,7 @@ from typing import Any
 import requests
 
 from .errors import AgentError
+from .conversation import bounded_history
 
 
 LOG = logging.getLogger("ai-agent.llm")
@@ -154,6 +155,7 @@ class Orchestrator:
             raise AgentError("empty_message", "Сообщение не должно быть пустым")
         if len(user_message) > 8192:
             raise AgentError("message_too_large", "Сообщение превышает 8192 символа")
+        bounded_history([{"role": "user", "content": user_message.strip()}], self.max_context_chars)
         if persist_user:
             self.sessions.append_message(session_id, {"role": "user", "content": user_message.strip()})
         history = self.sessions.history_with_summary(session_id, self.max_context_chars)
@@ -164,6 +166,7 @@ class Orchestrator:
         route_name = selected.route if selected is not None else "single_model"
         usage_total = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cached_tokens": 0, "llm_calls": 0, "tool_calls": 0}
         for _iteration in range(self.max_iterations):
+            conversation = [conversation[0]] + bounded_history(conversation[1:], self.max_context_chars)
             assistant = client.chat(conversation, tool_schemas)
             calls = assistant.get("tool_calls") or []
             raw_usage = assistant.pop("_usage", {})

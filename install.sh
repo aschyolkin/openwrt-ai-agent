@@ -92,8 +92,10 @@ install_file 0755 "$SCRIPT_DIR/bin/ai-agent" /usr/bin/ai-agent
 install_file 0755 "$SCRIPT_DIR/bin/ai-agent-cli" /usr/bin/ai-agent-cli
 install_file 0755 "$SCRIPT_DIR/bin/ai-agent-maintenance" /usr/bin/ai-agent-maintenance
 install_file 0755 "$SCRIPT_DIR/bin/ai-agent-log-monitor" /usr/bin/ai-agent-log-monitor
-install_file 0755 "$SCRIPT_DIR/bin/ai-agent-metrics-sample" /usr/bin/ai-agent-metrics-sample
 install_file 0755 "$SCRIPT_DIR/bin/ai-agent-telegram" /usr/bin/ai-agent-telegram
+# Собственного сэмплера метрик у агента больше нет (baseline читается из
+# VictoriaMetrics) — подчистить хвосты от версий, ставившихся до этой правки.
+rm -f /usr/bin/ai-agent-metrics-sample /var/lib/ai-agent/metrics.sqlite* /var/run/ai-agent-metrics-sample.lock
 
 LUCI_APP_DIR="$SCRIPT_DIR/luci-app-ai-agent"
 if [ -d "$LUCI_APP_DIR" ] && [ -d /www/luci-static/resources ]; then
@@ -162,7 +164,6 @@ case "$log_monitor_hours" in ''|*[!0-9]*) log_monitor_hours=4 ;; esac
 sed -i '/# ai-agent-log-monitor$/d' "$CRON"
 echo "23 */$log_monitor_hours * * * /usr/bin/ai-agent-log-monitor # ai-agent-log-monitor" >> "$CRON"
 sed -i '/# ai-agent-metrics-sample$/d' "$CRON"
-echo '*/10 * * * * /usr/bin/ai-agent-metrics-sample # ai-agent-metrics-sample' >> "$CRON"
 /etc/init.d/cron restart >/dev/null 2>&1 || true
 
 /etc/init.d/ai-agent enable

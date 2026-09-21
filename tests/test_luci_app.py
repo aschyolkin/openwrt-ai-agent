@@ -68,6 +68,7 @@ class LuciAppTests(unittest.TestCase):
             "request_timeout_seconds",
             "confirm_ttl_seconds",
             "backup_retention_days",
+            "history_retention_days",
             "max_tool_loop_iterations",
             "conversation_max_chars",
             "tool_context_max_chars",

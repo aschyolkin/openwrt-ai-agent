@@ -4,6 +4,9 @@ import json
 import logging
 import os
 import threading
+import time
+import sqlite3
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -20,11 +23,12 @@ from .redaction import sanitize
 from .registry import ToolRegistry
 from .safety.actions import ActionManager
 from .safety.backup import BackupStore
-from .storage.metrics import MetricsStore
 from .storage.sessions import SessionStore
+from .storage.audit import cleanup as cleanup_audit
 from .telegram_state import DEFAULT_TELEGRAM_HEALTH_PATH, read_telegram_health
 from .tools import register_all
 from .tools.backup import backup_restore
+from .victoriametrics import VictoriaMetricsClient
 
 
 LOG = logging.getLogger("ai-agent")
@@ -48,10 +52,10 @@ class AgentCore:
         self.ubus = UBusAdapter(self.runner)
         self.http = requests.Session()
         self.http.trust_env = False
-        self.sessions = SessionStore(self.config.database_path)
+        self.sessions = SessionStore(self.config.database_path, self.config.session_idle_ttl_seconds)
         self.backups = BackupStore(self.config.backups_dir, self.uci)
-        self.metrics = MetricsStore(self.config.metrics_path)
-        self.context = ToolContext(self.config, self.runner, self.uci, self.ubus, self.http, self.backups, self.metrics)
+        self.victoriametrics = VictoriaMetricsClient(self.config.victoriametrics_url, self.http)
+        self.context = ToolContext(self.config, self.runner, self.uci, self.ubus, self.http, self.backups, self.victoriametrics)
         self._session_locks = tuple(threading.RLock() for _ in range(64))
         self._state_lock = threading.RLock()
         self.registry = ToolRegistry()
@@ -67,9 +71,9 @@ class AgentCore:
             for action_id in interrupted
         ]
         try:
-            self.backups.cleanup(self.config.backup_retention_days)
-        except OSError as exc:
-            LOG.warning("backup cleanup failed: %s", exc)
+            self.cleanup()
+        except (OSError, sqlite3.Error) as exc:
+            LOG.warning("maintenance failed: %s", exc)
         self.orchestrator: Orchestrator | None = None
         self.llm_error: AgentError | None = None
         try:
@@ -326,6 +330,18 @@ class AgentCore:
             "startup_warnings": startup_warnings,
         }
 
+    def cleanup(self) -> dict[str, Any]:
+        # Acquire in a fixed order, before the storage/action locks. A chat or
+        # follow-up holds one of these locks throughout its entire lifecycle.
+        with ExitStack() as stack:
+            for lock in self._session_locks:
+                stack.enter_context(lock)
+            cutoff = int(time.time()) - self.config.history_retention_days * 86400
+            history, protected_actions = self.sessions.cleanup(cutoff)
+            audit_removed = cleanup_audit(self.config.audit_path, cutoff, protected_actions)
+            backups_removed = self.backups.cleanup(self.config.backup_retention_days)
+        return {"ok": True, "removed": backups_removed, "history": history, "audit_removed": audit_removed}
+
     def debug_uci(self, package: str) -> dict[str, Any]:
         if package not in {"network", "dhcp", "firewall", "netshift", "zapret", "adguardhome", "ai-agent"}:
             raise AgentError("debug_package_denied", "UCI-пакет отсутствует в debug allowlist")
@@ -358,7 +374,7 @@ class AgentCore:
         if method == "debug_uci":
             return self.debug_uci(str(params.get("package", "")))
         if method == "cleanup_backups":
-            return {"ok": True, "removed": self.backups.cleanup(self.config.backup_retention_days)}
+            return self.cleanup()
         raise AgentError("unknown_method", f"Неизвестный метод API: {method}")
 
 

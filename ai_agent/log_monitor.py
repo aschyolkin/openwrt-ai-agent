@@ -34,6 +34,7 @@ EXPECTED_NOISE = re.compile(
     r"procd.*instance on_config_change not found)",
     re.IGNORECASE,
 )
+CJK_TEXT = re.compile(r"[㐀-䶿一-鿿豈-﫿]")
 NETSHIFT_STOP = re.compile(r"netshift:.*(?:Stopped sing-box health monitor|Stop sing-box)", re.IGNORECASE)
 NETSHIFT_START = re.compile(r"netshift:.*Started sing-box health monitor", re.IGNORECASE)
 MAINTENANCE_TRANSIENT = re.compile(
@@ -196,6 +197,12 @@ class LogMonitor:
         data = json.loads(content)
         if not isinstance(data, dict) or data.get("severity") not in {"none", "warning", "critical"}:
             raise ValueError("invalid analysis response")
+        text_fields = [data.get("title"), data.get("summary"), *data.get("evidence", []), *data.get("recommended_actions", [])]
+        if any(isinstance(value, str) and CJK_TEXT.search(value) for value in text_fields):
+            # Модель (deepseek-v4-flash) изредка переключается на китайский вопреки
+            # системному промпту — не отправлять такой текст пользователю, а уйти
+            # в уже существующий regex-фолбэк ниже (severity по CRITICAL-сигнатурам).
+            raise ValueError("analysis response contains non-Russian (CJK) text")
         return data
 
     @staticmethod

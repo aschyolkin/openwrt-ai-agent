@@ -6,10 +6,9 @@ from pathlib import Path
 from typing import Any
 
 from ..command import first_executable
-from ..errors import AgentError, ValidationError
-from ..models import MutationPlan, VerificationResult
+from ..errors import ValidationError
 from ..redaction import redact_text, sanitize
-from ..registry import ExecClass, tool
+from ..registry import tool
 
 
 INSPECTION_TOPICS = (
@@ -267,101 +266,3 @@ def sys_inspect(context, arguments: dict[str, Any]) -> dict[str, Any]:
     if topic == "uci_config":
         return _uci_config(context, arguments)
     raise ValidationError("Неизвестный topic")
-
-
-def _service_call(context, service: str, action: str):
-    if not _SERVICE_NAME.fullmatch(service) or not (Path("/etc/init.d") / service).is_file():
-        raise ValidationError("Сервис не найден", {"service": service})
-    executable = first_executable(("/sbin/service", "/usr/sbin/service", "/usr/bin/service"))
-    return context.runner.run([executable, service, action], timeout=90, max_output_bytes=32768)
-
-
-def _service_state(context, service: str) -> dict[str, bool]:
-    return {
-        "running": _service_call(context, service, "status").returncode == 0,
-        "enabled": _service_call(context, service, "enabled").returncode == 0,
-    }
-
-
-def _service_apply(context, plan: MutationPlan) -> dict[str, Any]:
-    service = plan.prepared["service"]
-    action = plan.prepared["action"]
-    current = _service_state(context, service)
-    if current != plan.rollback_data["previous_state"]:
-        raise AgentError("state_changed", "Состояние сервиса изменилось после построения плана", {"expected": plan.rollback_data["previous_state"], "actual": current})
-    result = _service_call(context, service, action)
-    if not result.ok:
-        raise AgentError("service_action_failed", f"service {service} {action} завершился ошибкой", {"stderr": redact_text(result.stderr[:4096])})
-    return {"service": service, "action": action, "output": redact_text(result.stdout[:4096])}
-
-
-def _service_verify(context, plan: MutationPlan) -> VerificationResult:
-    service = plan.prepared["service"]
-    action = plan.prepared["action"]
-    state = _service_state(context, service)
-    if action in {"start", "restart", "reload"}:
-        ok = state["running"]
-    elif action == "stop":
-        ok = not state["running"]
-    elif action == "enable":
-        ok = state["enabled"]
-    else:
-        ok = not state["enabled"]
-    return VerificationResult(ok, {"service": service, "action": action, "state": state}, "Состояние сервиса подтверждено" if ok else "Сервис не достиг ожидаемого состояния")
-
-
-def _service_rollback(context, plan: MutationPlan, backup_dir: str) -> VerificationResult:
-    service = plan.prepared["service"]
-    previous = plan.rollback_data["previous_state"]
-    current = _service_state(context, service)
-    if current["enabled"] != previous["enabled"]:
-        _service_call(context, service, "enable" if previous["enabled"] else "disable")
-    current = _service_state(context, service)
-    if current["running"] != previous["running"]:
-        _service_call(context, service, "start" if previous["running"] else "stop")
-    actual = _service_state(context, service)
-    ok = actual == previous
-    return VerificationResult(ok, {"expected": previous, "actual": actual}, "Предыдущее состояние сервиса восстановлено" if ok else "Нужна ручная проверка сервиса")
-
-
-@tool(
-    name="sys_service_control",
-    description=(
-        "Управлять любым установленным procd/init.d сервисом после локального подтверждения: "
-        "start, stop, restart, reload, enable или disable. Для ai-agent self-control запрещён."
-    ),
-    parameters={
-        "type": "object",
-        "properties": {
-            "service": {"type": "string", "pattern": r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}"},
-            "action": {"type": "string", "enum": ["start", "stop", "restart", "reload", "enable", "disable"]},
-        },
-        "required": ["service", "action"],
-        "additionalProperties": False,
-    },
-    exec_class=ExecClass.MUTATING,
-    network_side_effect="service_state_change",
-    applier=_service_apply,
-    verifier=_service_verify,
-    rollback=_service_rollback,
-)
-def sys_service_control(context, arguments: dict[str, Any]) -> MutationPlan:
-    service = arguments["service"]
-    action = arguments["action"]
-    if service == "ai-agent":
-        raise ValidationError("ai-agent не может безопасно управлять собственным процессом")
-    if not (Path("/etc/init.d") / service).is_file():
-        raise ValidationError("Сервис не найден", {"service": service})
-    previous = _service_state(context, service)
-    critical = service in {"network", "firewall", "dropbear", "dnsmasq", "uhttpd", "odhcpd"}
-    warning = " ВНИМАНИЕ: действие может нарушить сеть или доступ по SSH." if critical and action in {"stop", "restart", "reload", "disable"} else ""
-    return MutationPlan(
-        summary=f"Выполнить service {service} {action}.{warning}",
-        diff=f"runtime service {service}: {previous} -> action={action}",
-        targets=[f"runtime:service:{service}"],
-        precondition_hashes={f"runtime:service:{service}": repr(previous)},
-        prepared={"service": service, "action": action},
-        services=[service],
-        verifier="service running/enabled state",
-        rollback_data={"previous_state": previous},
-    )

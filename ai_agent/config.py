@@ -24,6 +24,7 @@ class AgentConfig:
     max_tool_loop_iterations: int = 8
     confirm_ttl_seconds: int = 300
     backup_retention_days: int = 30
+    history_retention_days: int = 30
     log_level: str = "INFO"
     state_dir: str = "/var/lib/ai-agent"
     secrets_path: str = "/etc/ai-agent/secrets.env"
@@ -33,14 +34,12 @@ class AgentConfig:
     command_output_limit: int = 65536
     conversation_max_chars: int = 12000
     tool_context_max_chars: int = 16000
+    session_idle_ttl_seconds: int = 600
+    victoriametrics_url: str = "http://10.110.111.2:8428"
 
     @property
     def database_path(self) -> str:
         return str(Path(self.state_dir) / "sessions.sqlite")
-
-    @property
-    def metrics_path(self) -> str:
-        return str(Path(self.state_dir) / "metrics.sqlite")
 
     @property
     def backups_dir(self) -> str:
@@ -69,6 +68,7 @@ class AgentConfig:
             max_tool_loop_iterations=integer("max_tool_loop_iterations", 8, 1, 20),
             confirm_ttl_seconds=integer("confirm_ttl_seconds", 300, 30, 3600),
             backup_retention_days=integer("backup_retention_days", 30, 1, 365),
+            history_retention_days=integer("history_retention_days", 30, 1, 365),
             log_level=str(values.get("log_level", "INFO")).upper(),
             state_dir=str(values.get("state_dir", cls.state_dir)),
             secrets_path=str(values.get("secrets_path", cls.secrets_path)),
@@ -78,6 +78,8 @@ class AgentConfig:
             command_output_limit=integer("command_output_limit", 65536, 4096, 1024 * 1024),
             conversation_max_chars=integer("conversation_max_chars", 12000, 4000, 64000),
             tool_context_max_chars=integer("tool_context_max_chars", 16000, 4000, 32768),
+            session_idle_ttl_seconds=integer("session_idle_ttl_seconds", 600, 0, 86400),
+            victoriametrics_url=str(values.get("victoriametrics_url", cls.victoriametrics_url)).rstrip("/"),
         )
 
 

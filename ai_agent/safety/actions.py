@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import fcntl
-import json
-import os
 import sqlite3
 import threading
 import time
@@ -16,6 +14,7 @@ from ..models import MutationPlan, VerificationResult
 from ..redaction import sanitize
 from ..registry import ExecClass, ToolRegistry, validate_schema
 from ..storage.sessions import SessionStore
+from ..storage.audit import append_record
 from .backup import BackupStore
 
 
@@ -360,14 +359,7 @@ class ActionManager:
         return open(self.lock_path, "a+", encoding="utf-8")
 
     def _audit(self, event: str, action_id: str, details: dict[str, Any]) -> None:
-        record = json.dumps(
-            {"ts": int(time.time()), "event": event, "action_id": action_id, "details": sanitize(details)},
-            ensure_ascii=False, separators=(",", ":"),
-        ) + "\n"
-        Path(self.audit_path).parent.mkdir(parents=True, exist_ok=True)
-        descriptor = os.open(self.audit_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        try:
-            os.write(descriptor, record.encode("utf-8"))
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
+        append_record(self.audit_path, {
+            "ts": int(time.time()), "event": event, "action_id": action_id,
+            "details": sanitize(details),
+        })

@@ -6,8 +6,9 @@ import re
 from pathlib import Path
 from typing import Any
 
-from ..command import first_executable
+from ..command import DEFAULT_ALLOWED_EXECUTABLES, first_executable
 from ..errors import AgentError, ServiceNotReady, ValidationError
+from ..redaction import redact_text
 
 
 EMPTY_OBJECT = {"type": "object", "properties": {}, "additionalProperties": False}
@@ -27,12 +28,25 @@ def normalize_domain(value: str, allow_wildcard: bool = False) -> str:
     return ("*." if wildcard else "") + value
 
 
-def service_status(context, service: str) -> dict[str, Any]:
-    candidates = (f"/etc/init.d/{service}", "/sbin/service", "/usr/sbin/service", "/usr/bin/service")
+def service_call(context, service: str, action: str, timeout: int = 15):
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", service):
+        raise ValidationError("Недопустимое имя сервиса", {"service": service})
+    init_script = f"/etc/init.d/{service}"
+    if not Path(init_script).is_file():
+        raise ValidationError("Сервис не найден", {"service": service})
+    # Dynamic service names go through the allowlisted service executable.
+    # Direct init scripts remain a fallback only for fixed allowed paths.
+    candidates = ["/sbin/service", "/usr/sbin/service", "/usr/bin/service"]
+    if init_script in DEFAULT_ALLOWED_EXECUTABLES and (service != "netshift" or action in {"status", "reload"}):
+        candidates.append(init_script)
     executable = first_executable(candidates)
-    argv = [executable, "status"] if executable.startswith("/etc/init.d/") else [executable, service, "status"]
-    result = context.runner.run(argv, timeout=15, max_output_bytes=16384)
-    output = (result.stdout + "\n" + result.stderr).strip()
+    argv = [executable, action] if executable.startswith("/etc/init.d/") else [executable, service, action]
+    return context.runner.run(argv, timeout=timeout, max_output_bytes=32768)
+
+
+def service_status(context, service: str) -> dict[str, Any]:
+    result = service_call(context, service, "status")
+    output = redact_text((result.stdout + "\n" + result.stderr).strip())
     return {
         "service": service,
         "running": result.returncode == 0 and not result.timed_out,
@@ -41,16 +55,22 @@ def service_status(context, service: str) -> dict[str, Any]:
 
 
 def service_action(context, service: str, action: str, timeout: int = 60) -> dict[str, Any]:
-    candidates = (f"/etc/init.d/{service}", "/sbin/service", "/usr/sbin/service", "/usr/bin/service")
-    executable = first_executable(candidates)
-    argv = [executable, action] if executable.startswith("/etc/init.d/") else [executable, service, action]
-    result = context.runner.run(argv, timeout=timeout, max_output_bytes=32768)
+    if service == "ai-agent":
+        raise ValidationError("ai-agent не может безопасно управлять собственным процессом")
+    result = service_call(context, service, action, timeout)
     if not result.ok:
         raise AgentError(
             "service_action_failed", f"{service} {action} завершился ошибкой",
-            {"returncode": result.returncode, "stderr": result.stderr[:4096], "timed_out": result.timed_out},
+            {"returncode": result.returncode, "stderr": redact_text(result.stderr[:4096]), "timed_out": result.timed_out},
         )
-    return {"service": service, "action": action, "output": result.stdout[:4096]}
+    return {"service": service, "action": action, "output": redact_text(result.stdout[:4096])}
+
+
+def service_state(context, service: str) -> dict[str, bool]:
+    return {
+        "running": service_call(context, service, "status").ok,
+        "enabled": service_call(context, service, "enabled").ok,
+    }
 
 
 def process_running(name: str) -> bool:
