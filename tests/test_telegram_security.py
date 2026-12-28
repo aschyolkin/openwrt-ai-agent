@@ -5,24 +5,24 @@ from ai_agent.telegram_security import TelegramUpdateGuard, escape_html, split_m
 
 class TelegramSecurityTests(unittest.TestCase):
     def test_allowlist_deduplicates_and_assigns_session(self):
-        guard = TelegramUpdateGuard(frozenset({587849205}))
-        update = {"update_id": 1, "message": {"chat": {"id": 587849205}, "text": "status"}}
-        self.assertEqual(guard.accept(update), (True, "accepted", 587849205))
+        guard = TelegramUpdateGuard(frozenset({4242}))
+        update = {"update_id": 1, "message": {"chat": {"id": 4242}, "text": "status"}}
+        self.assertEqual(guard.accept(update), (True, "accepted", 4242))
         self.assertEqual(guard.accept(update)[1], "duplicate_update")
-        self.assertEqual(guard.session_id(587849205), "telegram:587849205")
+        self.assertEqual(guard.session_id(4242), "telegram:4242")
 
     def test_rejects_unknown_chat_and_oversized_message(self):
-        guard = TelegramUpdateGuard(frozenset({587849205}), max_message_length=4)
+        guard = TelegramUpdateGuard(frozenset({4242}), max_message_length=4)
         unknown = {"update_id": 1, "message": {"chat": {"id": 99}, "text": "hi"}}
-        oversized = {"update_id": 2, "message": {"chat": {"id": 587849205}, "text": "12345"}}
+        oversized = {"update_id": 2, "message": {"chat": {"id": 4242}, "text": "12345"}}
         self.assertEqual(guard.accept(unknown)[1], "chat_not_allowed")
         self.assertEqual(guard.accept(oversized)[1], "message_limit")
 
     def test_rate_limit_and_callback_chat_extraction(self):
         now = [100.0]
-        guard = TelegramUpdateGuard(frozenset({587849205}), rate_limit=1, clock=lambda: now[0])
-        first = {"update_id": 1, "message": {"chat": {"id": 587849205}, "text": "a"}}
-        callback = {"update_id": 2, "callback_query": {"message": {"chat": {"id": 587849205}}}}
+        guard = TelegramUpdateGuard(frozenset({4242}), rate_limit=1, clock=lambda: now[0])
+        first = {"update_id": 1, "message": {"chat": {"id": 4242}, "text": "a"}}
+        callback = {"update_id": 2, "callback_query": {"message": {"chat": {"id": 4242}}}}
         self.assertTrue(guard.accept(first)[0])
         self.assertEqual(guard.accept(callback)[1], "rate_limited")
         now[0] += 61

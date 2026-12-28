@@ -14,7 +14,7 @@ from ai_agent.telegram_state import (
 from ai_agent.telegram_worker import TelegramWorker
 
 
-CHAT_ID = 587849205
+CHAT_ID = 4242
 
 
 def message_update(update_id: int, text: str = "status") -> dict:
