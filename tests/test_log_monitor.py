@@ -23,7 +23,7 @@ class LogMonitorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             llm = Mock()
             telegram = FakeTelegramClient()
-            monitor = LogMonitor(llm, telegram, [587849205], str(Path(temporary) / "state.json"))
+            monitor = LogMonitor(llm, telegram, [4242], str(Path(temporary) / "state.json"))
             result = monitor.run(["Fri Aug 28 11:00:00 daemon.notice service started"], NOW)
             self.assertFalse(result["alerted"])
             llm.chat.assert_not_called()
@@ -33,7 +33,7 @@ class LogMonitorTests(unittest.TestCase):
             llm = Mock()
             llm.chat.return_value = {"content": '{"severity":"warning","title":"Сбой DNS","summary":"Повторы","evidence":["timeout"],"recommended_actions":["проверить DNS"]}'}
             telegram = FakeTelegramClient()
-            monitor = LogMonitor(llm, telegram, [587849205], str(Path(temporary) / "state.json"))
+            monitor = LogMonitor(llm, telegram, [4242], str(Path(temporary) / "state.json"))
             line = "Fri Aug 28 11:00:00 daemon.err token=abc123456789 error to 8.8.8.8 example.com"
             first = monitor.run([line], NOW)
             second = monitor.run([line], NOW)
@@ -50,7 +50,7 @@ class LogMonitorTests(unittest.TestCase):
             llm = Mock()
             llm.chat.return_value = {"content": '{"severity":"none","title":"","summary":"","evidence":[],"recommended_actions":[]}'}
             monitor = LogMonitor(
-                llm, FakeTelegramClient(), [587849205],
+                llm, FakeTelegramClient(), [4242],
                 str(Path(temporary) / "state.json"),
             )
             line = (
@@ -67,7 +67,7 @@ class LogMonitorTests(unittest.TestCase):
             llm = Mock()
             llm.chat.side_effect = RuntimeError("offline")
             telegram = FakeTelegramClient()
-            monitor = LogMonitor(llm, telegram, [587849205], str(Path(temporary) / "state.json"))
+            monitor = LogMonitor(llm, telegram, [4242], str(Path(temporary) / "state.json"))
             result = monitor.run(["Fri Aug 28 11:00:00 kern.crit kernel panic detected"], NOW)
             self.assertTrue(result["alerted"])
             self.assertEqual(result["severity"], "critical")
@@ -77,7 +77,7 @@ class LogMonitorTests(unittest.TestCase):
             llm = Mock()
             llm.chat.return_value = {"content": '{"severity":"critical","title":"ai-agent failed","summary":"duplicate tool","evidence":["duplicate"],"recommended_actions":[]}'}
             telegram = FakeTelegramClient()
-            monitor = LogMonitor(llm, telegram, [587849205], str(Path(temporary) / "state.json"))
+            monitor = LogMonitor(llm, telegram, [4242], str(Path(temporary) / "state.json"))
             result = monitor.run(
                 ["Fri Aug 28 11:00:00 daemon.err ai-agent failed duplicate tool"], NOW,
                 current_state={"ai_agent": "ready", "telegram": "running"},
@@ -97,7 +97,7 @@ class LogMonitorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             llm = Mock()
             telegram = FakeTelegramClient()
-            monitor = LogMonitor(llm, telegram, [587849205], str(Path(temporary) / "state.json"))
+            monitor = LogMonitor(llm, telegram, [4242], str(Path(temporary) / "state.json"))
             lines = [
                 "Fri Aug 28 11:00:00 user.notice netshift: Stopped sing-box health monitor",
                 "Fri Aug 28 11:00:01 user.notice netshift: Stop sing-box",
@@ -116,7 +116,7 @@ class LogMonitorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             llm = Mock()
             telegram = FakeTelegramClient()
-            monitor = LogMonitor(llm, telegram, [587849205], str(Path(temporary) / "state.json"))
+            monitor = LogMonitor(llm, telegram, [4242], str(Path(temporary) / "state.json"))
             lines = [
                 "Fri Aug 28 11:00:00 user.notice AdGuardHome: [error] dnsproxy: "
                 'unpacking udp packet err="bad question name: dns: bad rdata"'
@@ -134,7 +134,7 @@ class LogMonitorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             llm = Mock()
             telegram = FakeTelegramClient()
-            monitor = LogMonitor(llm, telegram, [587849205], str(Path(temporary) / "state.json"))
+            monitor = LogMonitor(llm, telegram, [4242], str(Path(temporary) / "state.json"))
             lines = [
                 'Fri Aug 28 11:00:00 user.notice AdGuardHome[1]: [error] dnsproxy: unpacking udp packet err="dns: bad rdata"',
                 'Fri Aug 28 11:00:01 user.notice AdGuardHome[1]: [error] dnsproxy: unpacking udp packet err="dns: buffer size too small"',
@@ -157,7 +157,7 @@ class LogMonitorTests(unittest.TestCase):
                 "evidence": ["sing-box: panic"], "recommended_actions": ["Перезапустить sing-box"],
             })}
             telegram = FakeTelegramClient()
-            monitor = LogMonitor(llm, telegram, [587849205], str(Path(temporary) / "state.json"))
+            monitor = LogMonitor(llm, telegram, [4242], str(Path(temporary) / "state.json"))
             lines = [
                 'Fri Aug 28 11:00:00 user.notice AdGuardHome[1]: [error] dnsproxy: unpacking udp packet err="dns: bad rdata"'
                 for _ in range(300)
