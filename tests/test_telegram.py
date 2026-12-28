@@ -10,10 +10,10 @@ from ai_agent.telegram import FakeTelegramClient, TelegramBotClient, TelegramErr
 class TelegramAdapterTests(unittest.TestCase):
     def test_fake_client_contract(self):
         client = FakeTelegramClient()
-        client.send_message(587849205, "ok")
-        client.edit_message(587849205, 1, "edited")
+        client.send_message(4242, "ok")
+        client.edit_message(4242, 1, "edited")
         client.answer_callback("cb-1", text="done")
-        self.assertEqual(client.sent[0]["chat_id"], 587849205)
+        self.assertEqual(client.sent[0]["chat_id"], 4242)
         self.assertEqual(client.edited[0]["message_id"], 1)
         self.assertEqual(client.callbacks[0]["callback_query_id"], "cb-1")
 
@@ -25,7 +25,7 @@ class TelegramAdapterTests(unittest.TestCase):
         )
         client = TelegramBotClient(token, session=session)
         with self.assertRaises(TelegramError) as raised:
-            client.send_message(587849205, "hello")
+            client.send_message(4242, "hello")
         self.assertNotIn(token, str(raised.exception))
         rendered = "".join(
             traceback.format_exception(

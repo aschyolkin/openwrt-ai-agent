@@ -8,26 +8,26 @@ class TelegramWorkerTests(unittest.TestCase):
     def test_message_routes_to_core_with_dedicated_session(self):
         client = FakeTelegramClient()
         calls = []
-        worker = TelegramWorker(client, lambda method, params: calls.append((method, params)) or {"message": "ok"}, frozenset({587849205}))
-        result = worker.handle_update({"update_id": 1, "message": {"chat": {"id": 587849205}, "text": "статус"}})
+        worker = TelegramWorker(client, lambda method, params: calls.append((method, params)) or {"message": "ok"}, frozenset({4242}))
+        result = worker.handle_update({"update_id": 1, "message": {"chat": {"id": 4242}, "text": "статус"}})
         self.assertEqual(result, "message")
         self.assertEqual(calls[0][0], "chat")
-        self.assertEqual(calls[0][1]["session_id"], "telegram:587849205")
+        self.assertEqual(calls[0][1]["session_id"], "telegram:4242")
         self.assertEqual(client.sent[0]["text"], "ok")
 
     def test_confirmation_callback_checks_chat_and_routes_core(self):
         client = FakeTelegramClient()
         calls = []
-        worker = TelegramWorker(client, lambda method, params: calls.append((method, params)) or {"message": "done"}, frozenset({587849205}))
-        result = worker.handle_update({"update_id": 2, "callback_query": {"id": "cb", "data": "confirm:a1:yes", "message": {"chat": {"id": 587849205}}}})
+        worker = TelegramWorker(client, lambda method, params: calls.append((method, params)) or {"message": "done"}, frozenset({4242}))
+        result = worker.handle_update({"update_id": 2, "callback_query": {"id": "cb", "data": "confirm:a1:yes", "message": {"chat": {"id": 4242}}}})
         self.assertEqual(result, "callback")
-        self.assertEqual(calls[0], ("confirm", {"session_id": "telegram:587849205", "action_id": "a1", "approve": True}))
+        self.assertEqual(calls[0], ("confirm", {"session_id": "telegram:4242", "action_id": "a1", "approve": True}))
         self.assertEqual(client.callbacks[0]["callback_query_id"], "cb")
 
     def test_confirmation_plan_gets_buttons_and_output_is_escaped(self):
         client = FakeTelegramClient()
-        worker = TelegramWorker(client, lambda method, params: {"status": "awaiting_confirmation", "action_id": "a1", "message": "<danger>"}, frozenset({587849205}))
-        worker.handle_update({"update_id": 3, "message": {"chat": {"id": 587849205}, "text": "change"}})
+        worker = TelegramWorker(client, lambda method, params: {"status": "awaiting_confirmation", "action_id": "a1", "message": "<danger>"}, frozenset({4242}))
+        worker.handle_update({"update_id": 3, "message": {"chat": {"id": 4242}, "text": "change"}})
         self.assertEqual(client.sent[0]["text"], "Подтвердите действие:\n&lt;danger&gt;.")
         self.assertIn("confirm:a1:yes", str(client.sent[0]["reply_markup"]))
         self.assertNotIn("rollback:a1:yes", str(client.sent[0]["reply_markup"]))
@@ -41,17 +41,17 @@ class TelegramWorkerTests(unittest.TestCase):
                 "ok": False, "state": "rollback_pending", "action_id": "a1",
                 "message": "Проверка пока не прошла",
             },
-            frozenset({587849205}),
+            frozenset({4242}),
         )
         update = {
             "update_id": 4,
             "callback_query": {
                 "id": "cb", "data": "reverify:a1:yes",
-                "message": {"chat": {"id": 587849205}},
+                "message": {"chat": {"id": 4242}},
             },
         }
         worker.handle_update(update)
-        self.assertEqual(calls[0], ("reverify", {"session_id": "telegram:587849205", "action_id": "a1"}))
+        self.assertEqual(calls[0], ("reverify", {"session_id": "telegram:4242", "action_id": "a1"}))
         markup = str(client.sent[0]["reply_markup"])
         self.assertIn("reverify:a1:yes", markup)
         self.assertIn("rollback:a1:yes", markup)
@@ -68,11 +68,11 @@ class TelegramWorkerTests(unittest.TestCase):
                     "message": "Открыть SSH из интернета на порту 9888/tcp",
                 },
             },
-            frozenset({587849205}),
+            frozenset({4242}),
         )
         worker.handle_update({
             "update_id": 5,
-            "callback_query": {"id": "cb", "data": "confirm:a1:yes", "message": {"chat": {"id": 587849205}}},
+            "callback_query": {"id": "cb", "data": "confirm:a1:yes", "message": {"chat": {"id": 4242}}},
         })
         self.assertEqual(client.sent[0]["text"], "Готово. Порт закрыт.")
         self.assertIn("9888", client.sent[1]["text"])
@@ -86,11 +86,11 @@ class TelegramWorkerTests(unittest.TestCase):
                 "ok": True, "state": "verified", "message": "SSH открыт",
                 "follow_up": {"ok": True, "status": "completed", "message": "Оба шага выполнены"},
             },
-            frozenset({587849205}),
+            frozenset({4242}),
         )
         worker.handle_update({
             "update_id": 6,
-            "callback_query": {"id": "cb", "data": "confirm:a1:yes", "message": {"chat": {"id": 587849205}}},
+            "callback_query": {"id": "cb", "data": "confirm:a1:yes", "message": {"chat": {"id": 4242}}},
         })
         self.assertEqual(client.sent[1]["text"], "Оба шага выполнены")
         self.assertNotIn("reply_markup", client.sent[1])
