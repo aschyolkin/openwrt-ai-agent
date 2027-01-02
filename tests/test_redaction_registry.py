@@ -20,16 +20,21 @@ class RedactionTests(unittest.TestCase):
         self.assertNotIn("secret.example.com", value)
         self.assertNotIn("8.8.8.8", value)
 
+    def test_syslog_priority_is_preserved_only_in_the_header(self):
+        line = "Wed Dec  9 23:30:00 2026 kern.crit kernel: example.org kern.crit"
+        self.assertEqual(redact_log_network_data(line),
+                         "Wed Dec  9 23:30:00 2026 kern.crit kernel: ***redacted-domain*** ***redacted-domain***")
+
     def test_provider_tokens_are_removed_without_assignment_labels(self):
         telegram = "1234567890:AAGabcdefghijklmnopqrstuvwxyz_123456"
-        yandex = "AQVNabcdefghijklmnopqrstuvwxyz_123456"
+        deepseek = "sk-" + "0123456789abcdef" * 2
         value = redact_text(
-            f"https://api.telegram.org/bot{telegram}/sendMessage key={yandex}"
+            f"https://api.telegram.org/bot{telegram}/sendMessage key {deepseek}"
         )
         self.assertNotIn(telegram, value)
-        self.assertNotIn(yandex, value)
+        self.assertNotIn(deepseek, value)
         self.assertIn("***redacted-telegram-token***", value)
-        self.assertIn("***redacted-yandex-key***", value)
+        self.assertIn("***redacted-deepseek-key***", value)
 
 
 class RegistryTests(unittest.TestCase):

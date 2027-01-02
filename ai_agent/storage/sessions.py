@@ -8,16 +8,22 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from ..conversation import bounded_history, recent_messages
+
 
 ACTIVE_STATES = ("pending", "confirmed", "applying", "applied", "rollback_pending")
+TERMINAL_STATES = ("verified", "cancelled", "expired", "stale", "failed", "rolled_back", "rollback_declined")
 
 
 class SessionStore:
-    def __init__(self, path: str):
+    def __init__(self, path: str, idle_ttl_seconds: int = 0):
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.connection = sqlite3.connect(path, timeout=15, check_same_thread=False)
         self.connection.row_factory = sqlite3.Row
         self._lock = threading.RLock()
+        # 0 отключает очистку по простою (сохранена только для обратной
+        # совместимости/тестов — в проде задаётся UCI-опцией session_idle_ttl_seconds).
+        self.idle_ttl_seconds = max(0, int(idle_ttl_seconds))
         self._initialize()
 
     def _initialize(self) -> None:
@@ -59,6 +65,7 @@ class SessionStore:
                     follow_up_json TEXT
                 );
                 CREATE INDEX IF NOT EXISTS actions_state ON actions(state, updated_at);
+                CREATE INDEX IF NOT EXISTS actions_session ON actions(session_id);
                 CREATE TABLE IF NOT EXISTS llm_usage (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     created_at INTEGER NOT NULL,
@@ -76,6 +83,8 @@ class SessionStore:
                     request_id TEXT
                 );
                 CREATE INDEX IF NOT EXISTS llm_usage_session ON llm_usage(session_id, id);
+                CREATE INDEX IF NOT EXISTS llm_usage_created ON llm_usage(created_at);
+                CREATE INDEX IF NOT EXISTS messages_created ON messages(created_at);
                 """
             )
             columns = {
@@ -123,6 +132,15 @@ class SessionStore:
         session_id = session_id or uuid.uuid4().hex
         now = int(time.time())
         with self._lock, self.connection:
+            if self.idle_ttl_seconds > 0:
+                row = self.connection.execute(
+                    "SELECT updated_at FROM sessions WHERE id=?", (session_id,),
+                ).fetchone()
+                # Беседа не продолжалась дольше TTL — считаем прошлый контекст
+                # устаревшим и стираем его. session_id (и llm_usage-статистика)
+                # сохраняются, чтобы Telegram/CLI-клиент не заметил смены ID.
+                if row is not None and now - row["updated_at"] > self.idle_ttl_seconds:
+                    self.connection.execute("DELETE FROM messages WHERE session_id=?", (session_id,))
             self.connection.execute(
                 "INSERT OR IGNORE INTO sessions(id, created_at, updated_at) VALUES (?, ?, ?)",
                 (session_id, now, now),
@@ -151,25 +169,7 @@ class SessionStore:
 
     def history_bounded(self, session_id: str, max_chars: int = 12000, scan_limit: int = 300) -> list[dict[str, Any]]:
         """Return complete recent turns within a serialized character budget."""
-        messages = self.history(session_id, scan_limit)
-        if not messages:
-            return []
-        turns: list[list[dict[str, Any]]] = []
-        for message in messages:
-            if message.get("role") == "user" or not turns:
-                turns.append([])
-            turns[-1].append(message)
-        selected: list[list[dict[str, Any]]] = []
-        used = 0
-        for turn in reversed(turns):
-            size = len(json.dumps(turn, ensure_ascii=False, separators=(",", ":")))
-            if selected and used + size > max_chars:
-                break
-            selected.append(turn)
-            used += size
-            if used >= max_chars:
-                break
-        return [message for turn in reversed(selected) for message in turn]
+        return bounded_history(self.history(session_id, scan_limit), max_chars)
 
     @staticmethod
     def _summarize_messages(messages: list[dict[str, Any]], max_chars: int = 2200) -> str:
@@ -200,16 +200,13 @@ class SessionStore:
     def history_with_summary(self, session_id: str, max_chars: int = 12000) -> list[dict[str, Any]]:
         all_messages = self.history(session_id, 300)
         recent_budget = max(2000, max_chars - 2400)
-        recent = self.history_bounded(session_id, recent_budget, 300)
+        recent = recent_messages(all_messages, recent_budget)
         omitted_count = max(0, len(all_messages) - len(recent))
         if not omitted_count:
-            return recent
+            return bounded_history(recent, max_chars)
         summary = self._summarize_messages(all_messages[:omitted_count])
         result = [{"role": "system", "content": summary}] + recent
-        while len(json.dumps(result, ensure_ascii=False, separators=(",", ":"))) > max_chars and len(summary) > 400:
-            summary = summary[: max(400, len(summary) - 400)]
-            result[0]["content"] = summary
-        return result
+        return bounded_history(result, max_chars)
 
     def create_action(
         self,
@@ -349,3 +346,67 @@ class SessionStore:
             if action:
                 result.append(action)
         return result
+
+    def cleanup(self, cutoff: int) -> tuple[dict[str, int], set[str]]:
+        """Prune old data, preserving unresolved actions and complete turns.
+
+        Callers serialize this with chat/confirm so an in-flight request cannot
+        lose its transcript. Freed SQLite pages are reused by future writes.
+        """
+        counts = {}
+        placeholders = ",".join("?" for _ in TERMINAL_STATES)
+        with self._lock, self.connection:
+            self.connection.execute(
+                "UPDATE actions SET state='expired', updated_at=? WHERE state='pending' AND expires_at<?",
+                (int(time.time()), int(time.time())),
+            )
+            protected = self.connection.execute(
+                f"SELECT id, session_id FROM actions WHERE state NOT IN ({placeholders}) "
+                "OR follow_up_state='running'", TERMINAL_STATES,
+            ).fetchall()
+            protected_sessions = {row["session_id"] for row in protected}
+            counts["llm_usage"] = self.connection.execute(
+                "DELETE FROM llm_usage WHERE created_at<?", (cutoff,),
+            ).rowcount
+            counts["actions"] = self.connection.execute(
+                f"DELETE FROM actions WHERE updated_at<? AND state IN ({placeholders}) "
+                "AND COALESCE(follow_up_state, '') != 'running'",
+                (cutoff, *TERMINAL_STATES),
+            ).rowcount
+            counts["messages"] = 0
+            sessions = self.connection.execute(
+                "SELECT id, updated_at FROM sessions WHERE id IN "
+                "(SELECT session_id FROM messages WHERE created_at<?)", (cutoff,),
+            ).fetchall()
+            for session in sessions:
+                sid = session["id"]
+                if sid in protected_sessions:
+                    continue
+                # Keep the user message starting the first retained turn,
+                # even if it predates the cutoff (e.g. a long-running request).
+                boundary = self.connection.execute(
+                    "SELECT MIN(id) FROM messages WHERE session_id=? AND created_at>=?",
+                    (sid, cutoff),
+                ).fetchone()[0]
+                if boundary is None and session["updated_at"] < cutoff:
+                    counts["messages"] += self.connection.execute(
+                        "DELETE FROM messages WHERE session_id=?", (sid,),
+                    ).rowcount
+                    continue
+                before = boundary if boundary is not None else 9223372036854775807
+                for row in self.connection.execute(
+                    "SELECT id, payload_json FROM messages WHERE session_id=? AND id<=? ORDER BY id DESC",
+                    (sid, before),
+                ):
+                    if json.loads(row["payload_json"]).get("role") == "user":
+                        counts["messages"] += self.connection.execute(
+                            "DELETE FROM messages WHERE session_id=? AND id<?", (sid, row["id"]),
+                        ).rowcount
+                        break
+            counts["sessions"] = self.connection.execute(
+                "DELETE FROM sessions WHERE updated_at<? "
+                "AND NOT EXISTS (SELECT 1 FROM messages WHERE session_id=sessions.id) "
+                "AND NOT EXISTS (SELECT 1 FROM actions WHERE session_id=sessions.id)",
+                (cutoff,),
+            ).rowcount
+        return counts, {row["id"] for row in protected}

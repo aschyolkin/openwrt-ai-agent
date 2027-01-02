@@ -1,15 +1,16 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-from ..adapters import state_hashes
 from ..errors import AgentError
 from ..models import MutationPlan, VerificationResult
 from ..registry import ExecClass, tool
-from .common import DOMAIN_PATTERN, EMPTY_OBJECT, dns_query, nft_ruleset_text, normalize_domain, service_action, service_status
+from .common import DOMAIN_PATTERN, EMPTY_OBJECT, dns_query, nft_ruleset_text, normalize_domain, service_status
+from .services import apply_service_plan, plan_service_action, rollback_service_plan, verify_service_plan
 
 
 def _agh_blocked_verdict(adguard: dict[str, Any], singbox: dict[str, Any]) -> tuple[bool, bool]:
@@ -158,18 +159,26 @@ def agh_diagnose_domain(context, arguments: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _restart_service_plan(plan: MutationPlan) -> MutationPlan:
+    # Plans persisted before the shared lifecycle did not record enabled state.
+    if plan.prepared.get("service"):
+        return plan
+    return replace(
+        plan, prepared={"service": "adguardhome", "action": "restart"},
+        rollback_data={"previous_state": {"running": plan.rollback_data["was_running"]}},
+    )
+
+
 def _agh_restart_apply(context, plan: MutationPlan) -> dict[str, Any]:
-    return service_action(context, "adguardhome", "restart", 60)
+    return apply_service_plan(context, _restart_service_plan(plan))
 
 
 def _agh_restart_verify(context, plan: MutationPlan) -> VerificationResult:
-    status = service_status(context, "adguardhome")
-    return VerificationResult(bool(status["running"]), {"service": status}, "AdGuardHome отвечает" if status["running"] else "AdGuardHome не запущен")
+    return verify_service_plan(context, _restart_service_plan(plan))
 
 
 def _agh_restart_rollback(context, plan: MutationPlan, backup_dir: str) -> VerificationResult:
-    service_action(context, "adguardhome", "restart", 60)
-    return _agh_restart_verify(context, plan)
+    return rollback_service_plan(context, _restart_service_plan(plan), backup_dir)
 
 
 @tool(
@@ -183,11 +192,6 @@ def _agh_restart_rollback(context, plan: MutationPlan, backup_dir: str) -> Verif
     rollback=_agh_restart_rollback,
 )
 def agh_restart(context, arguments: dict[str, Any]) -> MutationPlan:
-    before = service_status(context, "adguardhome")
-    return MutationPlan(
-        summary="Перезапустить AdGuardHome (возможна краткая пауза DNS)",
-        diff=f"runtime adguardhome: {'running' if before['running'] else 'stopped'} -> restart",
-        targets=[], precondition_hashes={}, services=["adguardhome"], verifier="service_running",
-        rollback_data={"was_running": before["running"]},
-    )
-
+    plan = plan_service_action(context, "adguardhome", "restart")
+    plan.summary = "Перезапустить AdGuardHome (возможна краткая пауза DNS)"
+    return plan

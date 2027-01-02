@@ -6,7 +6,9 @@ from typing import Any
 
 import requests
 
+from .conversation import bounded_history
 from .errors import AgentError
+from .local_answers import local_answer, scoped_prompt
 
 
 LOG = logging.getLogger("ai-agent.llm")
@@ -67,7 +69,8 @@ def compact_tool_result(value: Any, max_chars: int = 16000, max_lines: int = 200
 
 
 class LLMClient:
-    def __init__(self, base_url: str, api_key: str, model: str, timeout: int = 60, session: requests.Session | None = None):
+    def __init__(self, base_url: str, api_key: str, model: str, timeout: int = 60, session: requests.Session | None = None, *, provider: str = "DeepSeek"):
+        self.provider = provider
         self.base_url = base_url.rstrip("/")
         self._api_key = api_key
         self.model = model
@@ -75,18 +78,31 @@ class LLMClient:
         self.session = session or requests.Session()
 
     def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> dict[str, Any]:
+        if tools and self.provider == "DeepSeek":
+            # With tools in the request DeepSeek rejects (HTTP 400) any earlier
+            # assistant turn without reasoning_content; transcripts stored before
+            # the switch to DeepSeek do not have it.
+            messages = [
+                {**item, "reasoning_content": item.get("reasoning_content") or ""}
+                if item.get("role") == "assistant" else item
+                for item in messages
+            ]
         payload = {
             "model": self.model,
             "messages": messages,
             "temperature": 0.1,
-            "max_tokens": 4000,
-            # Reasoning models (e.g. gpt-oss) spend part of max_tokens on a hidden
+            "max_tokens": 8000,
+            # DeepSeek thinks by default and spends part of max_tokens on a hidden
             # reasoning_content before the visible answer; "low" keeps enough budget
             # for the actual reply instead of it being silently truncated to empty.
             "reasoning_effort": "low",
         }
         if tools:
-            payload.update({"tools": tools, "tool_choice": "auto", "parallel_tool_calls": False})
+            payload.update({"tools": tools, "tool_choice": "auto"})
+            if self.provider == "DeepSeek":
+                payload["parallel_tool_calls"] = False
+        if self.provider == "Z.AI":
+            payload["thinking"] = {"type": "enabled", "clear_thinking": True}
         try:
             response = self.session.post(
                 self.base_url + "/chat/completions",
@@ -95,11 +111,11 @@ class LLMClient:
                 timeout=(10, self.timeout),
             )
         except requests.RequestException as exc:
-            raise AgentError("llm_unavailable", "Yandex AI Studio недоступен", retryable=True) from exc
+            raise AgentError("llm_unavailable", f"{self.provider} API недоступен", retryable=True) from exc
         if response.status_code >= 400:
             request_id = response.headers.get("x-request-id") or response.headers.get("request-id")
             raise AgentError(
-                "llm_api_error", f"Yandex AI Studio вернул HTTP {response.status_code}",
+                "llm_api_error", f"{self.provider} API вернул HTTP {response.status_code}",
                 {"status": response.status_code, "request_id": request_id}, retryable=response.status_code >= 500,
             )
         try:
@@ -107,7 +123,7 @@ class LLMClient:
             choice = data["choices"][0]
             message = dict(choice["message"])
         except (ValueError, KeyError, IndexError, TypeError) as exc:
-            raise AgentError("llm_invalid_response", "Yandex AI Studio вернул неожиданный формат") from exc
+            raise AgentError("llm_invalid_response", f"{self.provider} API вернул неожиданный формат") from exc
         if not isinstance(message, dict):
             raise AgentError("llm_invalid_response", "В ответе LLM отсутствует message")
         if not message.get("content") and not message.get("tool_calls") and choice.get("finish_reason") == "length":
@@ -136,6 +152,31 @@ class LLMClient:
         return message
 
 
+def validated_user_turn(message: str, max_context_chars: int) -> dict[str, str]:
+    if not isinstance(message, str) or not message.strip():
+        raise AgentError("empty_message", "Сообщение не должно быть пустым")
+    if len(message) > 8192:
+        raise AgentError("message_too_large", "Сообщение превышает 8192 символа")
+    turn = {"role": "user", "content": message.strip()}
+    bounded_history([turn], max_context_chars)
+    return turn
+
+
+def try_local_chat(session_id: str, turn: dict[str, str], registry, context, sessions) -> dict[str, Any] | None:
+    try:
+        answer = local_answer(turn["content"], registry, context)
+    except (AgentError, OSError):
+        return None
+    if not answer:
+        return None
+    sessions.append_message(session_id, turn)
+    sessions.append_message(session_id, {"role": "assistant", "content": answer})
+    return {
+        "ok": True, "session_id": session_id, "status": "completed", "message": answer,
+        "model_route": "local", "usage": {"llm_calls": 0, "tool_calls": 1, "total_tokens": 0},
+    }
+
+
 class Orchestrator:
     def __init__(self, client: LLMClient, registry, actions, sessions, context, system_prompt: str, max_iterations: int = 8, model_router=None, max_context_chars: int = 12000, max_tool_context_chars: int = 16000):
         self.client = client
@@ -150,26 +191,30 @@ class Orchestrator:
         self.max_tool_context_chars = max_tool_context_chars
 
     def chat(self, session_id: str, user_message: str, *, persist_user: bool = True) -> dict[str, Any]:
-        if not isinstance(user_message, str) or not user_message.strip():
-            raise AgentError("empty_message", "Сообщение не должно быть пустым")
-        if len(user_message) > 8192:
-            raise AgentError("message_too_large", "Сообщение превышает 8192 символа")
+        user_turn = validated_user_turn(user_message, self.max_context_chars)
         if persist_user:
-            self.sessions.append_message(session_id, {"role": "user", "content": user_message.strip()})
+            local = try_local_chat(session_id, user_turn, self.registry, self.context, self.sessions)
+            if local is not None:
+                return local
+            self.sessions.append_message(session_id, user_turn)
         history = self.sessions.history_with_summary(session_id, self.max_context_chars)
-        conversation = [{"role": "system", "content": self.system_prompt}] + history
         selected = self.model_router.select(user_message) if self.model_router is not None else None
+        allowed = selected.tool_names if selected is not None else None
+        prompt = scoped_prompt(self.system_prompt, allowed)
+        conversation = [{"role": "system", "content": prompt}] + history
         client = selected.client if selected is not None else self.client
-        tool_schemas = self.registry.schemas(selected.tool_names if selected is not None else None)
+        tool_schemas = self.registry.schemas(allowed)
         route_name = selected.route if selected is not None else "single_model"
         usage_total = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cached_tokens": 0, "llm_calls": 0, "tool_calls": 0}
         for _iteration in range(self.max_iterations):
+            conversation = [conversation[0]] + bounded_history(conversation[1:], self.max_context_chars)
             assistant = client.chat(conversation, tool_schemas)
+            model = assistant.pop("_model", client.model)
             calls = assistant.get("tool_calls") or []
             raw_usage = assistant.pop("_usage", {})
             request_metrics = assistant.pop("_request_metrics", {})
             usage_row = {
-                "model": client.model, "model_route": route_name,
+                "model": model, "model_route": route_name,
                 "prompt_tokens": _token_count(raw_usage.get("prompt_tokens")),
                 "completion_tokens": _token_count(raw_usage.get("completion_tokens")),
                 "total_tokens": _token_count(raw_usage.get("total_tokens")),
@@ -186,7 +231,7 @@ class Orchestrator:
             usage_total["tool_calls"] += len(calls)
             LOG.info(
                 "llm_usage model=%s route=%s prompt_tokens=%d completion_tokens=%d total_tokens=%d cached_tokens=%d session_id=%s tools_count=%d tool_calls=%d messages_chars=%d tool_schema_chars=%d",
-                client.model, route_name, usage_row["prompt_tokens"], usage_row["completion_tokens"],
+                model, route_name, usage_row["prompt_tokens"], usage_row["completion_tokens"],
                 usage_row["total_tokens"], usage_row["cached_tokens"], session_id,
                 usage_row["tools_count"], usage_row["tool_calls"], usage_row["messages_chars"],
                 usage_row["tool_schema_chars"],
@@ -195,15 +240,19 @@ class Orchestrator:
                 "role": "assistant",
                 "content": assistant.get("content") or "",
             }
-            if assistant.get("tool_calls"):
-                stored_assistant["tool_calls"] = assistant["tool_calls"]
+            if calls:
+                stored_assistant["tool_calls"] = calls
             self.sessions.append_message(session_id, stored_assistant)
-            conversation.append(stored_assistant)
             if not calls:
                 result = {"ok": True, "session_id": session_id, "status": "completed", "message": assistant.get("content") or "", "usage": usage_total}
                 if selected is not None:
-                    result.update({"model": client.model, "model_route": selected.route})
+                    result.update({"model": model, "model_route": selected.route})
                 return result
+            # Reasoning belongs only to the current tool exchange, never to stored history.
+            current = dict(stored_assistant)
+            if assistant.get("reasoning_content"):
+                current["reasoning_content"] = assistant["reasoning_content"]
+            conversation.append(current)
             mutating_calls = []
             for call in calls:
                 name = str(call.get("function", {}).get("name", ""))
@@ -236,6 +285,8 @@ class Orchestrator:
                     conversation.append(tool_message)
                     continue
                 try:
+                    if allowed is not None and name not in allowed:
+                        raise AgentError("tool_not_allowed", "Инструмент недоступен в текущем режиме")
                     spec = self.registry.get(name)
                     if spec.exec_class.value == "mutating":
                         pending = self.actions.plan(session_id, name, arguments)
@@ -246,7 +297,7 @@ class Orchestrator:
                         self.sessions.append_message(session_id, tool_message)
                         result = {"ok": True, "session_id": session_id, **pending, "usage": usage_total}
                         if selected is not None:
-                            result.update({"model": client.model, "model_route": selected.route})
+                            result.update({"model": model, "model_route": selected.route})
                         return result
                     result = self.registry.invoke_read_only(name, self.context, arguments)
                 except AgentError as exc:

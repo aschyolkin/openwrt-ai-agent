@@ -3,47 +3,40 @@ from __future__ import annotations
 import fcntl
 import json
 import os
-import subprocess
 import syslog
 import traceback
+from datetime import datetime
 from pathlib import Path
 
 import requests
 
-from .adapters import UCIAdapter, load_agent_config
+from .adapters import UBusAdapter, UCIAdapter, load_agent_config
 from .command import CommandRunner
-from .config import load_env_file, load_secret
-from .llm_client import LLMClient
-from .log_monitor import LogMonitor, collect_logread
+from .config import load_env_file
+from .errors import AgentError
+from .llm_provider import make_llm_client
+from .log_monitor import LogMonitor, buffered_events, collect_logread
 from .redaction import redact_text
+from .router_overview import service_inventory
 from .telegram import DEFAULT_TELEGRAM_PROXY, TelegramBotClient
 
 
-def _status(command: list[str]) -> str:
+def runtime_state(ubus: UBusAdapter) -> dict[str, str]:
     try:
-        result = subprocess.run(command, capture_output=True, text=True, timeout=8, check=False)
-        return (result.stdout or result.stderr).strip().lower()[:80]
-    except (OSError, subprocess.SubprocessError):
-        return "unknown"
-
-
-def _process_running(fragment: str) -> bool:
-    try:
-        result = subprocess.run(["/bin/ps", "w"], capture_output=True, text=True, timeout=8, check=False)
-        return any(fragment in line for line in result.stdout.splitlines())
-    except (OSError, subprocess.SubprocessError):
-        return False
-
-
-def runtime_state() -> dict[str, str]:
-    agent_status = _status(["/etc/init.d/ai-agent", "status"])
-    return {
-        "ai_agent": "ready" if agent_status == "running" else agent_status,
-        "telegram": _status(["/etc/init.d/ai-agent-telegram", "status"]),
-        "adguardhome": _status(["/etc/init.d/adguardhome", "status"]),
-        "zapret": _status(["/etc/init.d/zapret", "status"]),
-        "sing_box": "running" if _process_running("/usr/bin/sing-box run") else "not_running",
-    }
+        services = service_inventory(ubus)
+    except (AgentError, OSError):
+        return {}
+    aliases = {"ai-agent": "ai_agent", "ai-agent-telegram": "telegram", "sing-box": "sing_box"}
+    states = {}
+    for name, instances in services.items():
+        if instances["stopped_supervised_instances"]:
+            status = "degraded" if instances["running_instances"] else "stopped"
+        else:
+            status = "running"
+        if name == "ai-agent" and status == "running":
+            status = "ready"
+        states[aliases.get(name, name)] = status
+    return states
 
 
 def main() -> None:
@@ -53,24 +46,24 @@ def main() -> None:
         except BlockingIOError:
             return
         try:
-            config = load_agent_config(UCIAdapter(CommandRunner()))
+            runner = CommandRunner()
+            config = load_agent_config(UCIAdapter(runner))
             telegram_env = load_env_file(
                 os.environ.get("AI_AGENT_TELEGRAM_ENV", "/etc/ai-agent/telegram.env"),
             )
             chats = [int(item.strip()) for item in telegram_env.get("TELEGRAM_ALLOWED_CHAT_IDS", "").split(",") if item.strip()]
-            api_key = load_secret(config.secrets_path)
             http = requests.Session()
             http.trust_env = False
-            llm = LLMClient(
-                config.api_base_url, api_key, config.complex_model_id, config.request_timeout_seconds, http,
-            )
+            llm = make_llm_client(config, config.complex_model_id, http)
             telegram = TelegramBotClient(
                 telegram_env["TELEGRAM_BOT_TOKEN"], proxy=telegram_env.get("TELEGRAM_PROXY") or DEFAULT_TELEGRAM_PROXY,
             )
             monitor = LogMonitor(
                 llm, telegram, chats, str(Path(config.state_dir) / "log-monitor-state.json"),
             )
-            print(json.dumps(monitor.run(collect_logread(), current_state=runtime_state()), ensure_ascii=False))
+            events = buffered_events(collect_logread(), datetime.now(), save=True)
+            result = monitor.run(events, current_state=runtime_state(UBusAdapter(runner)))
+            print(json.dumps(result, ensure_ascii=False))
         except Exception:
             # Без этого cron-запуск, упавший на исключении (сеть до LLM/Telegram,
             # битый секрет и т.п.), выглядел бы неотличимо от "cron не сработал" —

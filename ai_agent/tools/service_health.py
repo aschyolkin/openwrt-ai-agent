@@ -123,7 +123,7 @@ def netshift_service_health(context, arguments: dict[str, Any]) -> dict[str, Any
             haystack = " ".join([host, rule, *map(str, chains)]).casefold()
             if any(domain in host.casefold() for domain in domains) or any(keyword in haystack for keyword in keywords):
                 connections.append({
-                    "host": host or None,
+                    "host": host or None, "inbound_type": metadata.get("type"),
                     "network": metadata.get("network"),
                     "destination_port": metadata.get("destinationPort"),
                     "chains": chains,
@@ -142,7 +142,7 @@ def netshift_service_health(context, arguments: dict[str, Any]) -> dict[str, Any
     route_configured = bool(
         process_alive and api_available and fakeip_observed and configured_rules and firewall["active"]
     )
-    active_traffic = bool(connections)
+    active_traffic = any(str(x["inbound_type"]).lower().startswith("tproxy") for x in connections)
 
     if active_traffic:
         status = "working_traffic_observed"
@@ -172,7 +172,7 @@ def netshift_service_health(context, arguments: dict[str, Any]) -> dict[str, Any
         "dns": dns_checks,
         "matched_route_references": configured_rules,
         "selectors": selectors,
-        "matching_connections": connections,
+        "matching_connections": connections[:20],
         "interpretation": (
             "Отсутствие активного соединения не означает поломку: клиент мог не использовать сервис в момент проверки. "
             "Ping fake-IP и zapret dwc.sh не являются проверками доступности этого сервиса. "

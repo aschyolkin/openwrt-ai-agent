@@ -3,7 +3,11 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import threading
+import time
+import sqlite3
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -11,20 +15,22 @@ import requests
 
 from .adapters import UBusAdapter, UCIAdapter, load_agent_config
 from .command import CommandRunner
-from .config import AgentConfig, ensure_private_directory, load_env_file, load_secret
+from .config import AgentConfig, ensure_private_directory, load_env_file
 from .context import ToolContext
 from .errors import AgentError
-from .llm_client import LLMClient, Orchestrator
+from .llm_client import Orchestrator, try_local_chat, validated_user_turn
+from .llm_provider import make_llm_client, provider_state
 from .model_router import ModelRouter
 from .redaction import sanitize
 from .registry import ToolRegistry
 from .safety.actions import ActionManager
 from .safety.backup import BackupStore
-from .storage.metrics import MetricsStore
 from .storage.sessions import SessionStore
+from .storage.audit import cleanup as cleanup_audit
 from .telegram_state import DEFAULT_TELEGRAM_HEALTH_PATH, read_telegram_health
 from .tools import register_all
 from .tools.backup import backup_restore
+from .victoriametrics import VictoriaMetricsClient
 
 
 LOG = logging.getLogger("ai-agent")
@@ -35,6 +41,15 @@ LOG = logging.getLogger("ai-agent")
 # the chain cannot run away on its own; this cap only stops a model that keeps
 # proposing the same step forever.
 FOLLOW_UP_CHAIN_LIMIT = 8
+
+
+MODEL_STATUS_QUESTION = re.compile(
+    r"(?:/model|(?:(?:скажи|покажи)\s*,?\s+)?"
+    r"(?:кака(?:я|ю)|как(?:ой|ую|ая))\s+(?:[\w-]+\s+){0,3}"
+    r"(?:llm|модель|языковая модель)(?:\s+[\w-]+){0,5}|"
+    r"на какой (?:llm|модели) ты (?:сейчас )?работаешь)[\s?.!]*",
+    re.IGNORECASE,
+)
 
 
 class AgentCore:
@@ -48,10 +63,10 @@ class AgentCore:
         self.ubus = UBusAdapter(self.runner)
         self.http = requests.Session()
         self.http.trust_env = False
-        self.sessions = SessionStore(self.config.database_path)
+        self.sessions = SessionStore(self.config.database_path, self.config.session_idle_ttl_seconds)
         self.backups = BackupStore(self.config.backups_dir, self.uci)
-        self.metrics = MetricsStore(self.config.metrics_path)
-        self.context = ToolContext(self.config, self.runner, self.uci, self.ubus, self.http, self.backups, self.metrics)
+        self.victoriametrics = VictoriaMetricsClient(self.config.victoriametrics_url, self.http)
+        self.context = ToolContext(self.config, self.runner, self.uci, self.ubus, self.http, self.backups, self.victoriametrics)
         self._session_locks = tuple(threading.RLock() for _ in range(64))
         self._state_lock = threading.RLock()
         self.registry = ToolRegistry()
@@ -67,22 +82,15 @@ class AgentCore:
             for action_id in interrupted
         ]
         try:
-            self.backups.cleanup(self.config.backup_retention_days)
-        except OSError as exc:
-            LOG.warning("backup cleanup failed: %s", exc)
+            self.cleanup()
+        except (OSError, sqlite3.Error) as exc:
+            LOG.warning("maintenance failed: %s", exc)
         self.orchestrator: Orchestrator | None = None
         self.llm_error: AgentError | None = None
         try:
-            api_key = load_secret(self.config.secrets_path)
             prompt = self._load_prompt()
-            complex_client = LLMClient(
-                self.config.api_base_url, api_key, self.config.complex_model_id,
-                self.config.request_timeout_seconds, self.http,
-            )
-            simple_client = LLMClient(
-                self.config.api_base_url, api_key, self.config.simple_model_id,
-                self.config.request_timeout_seconds, self.http,
-            )
+            complex_client = make_llm_client(self.config, self.config.complex_model_id, self.http)
+            simple_client = make_llm_client(self.config, self.config.simple_model_id, self.http)
             router = ModelRouter(simple_client, complex_client) if self.config.model_routing_enabled else None
             self.orchestrator = Orchestrator(
                 complex_client, self.registry, self.actions, self.sessions, self.context,
@@ -109,17 +117,36 @@ class AgentCore:
     def chat(self, session_id: str | None, message: str) -> dict[str, Any]:
         session_id = self.sessions.ensure_session(session_id)
         with self._session_lock(session_id):
+            if isinstance(message, str) and MODEL_STATUS_QUESTION.fullmatch(message.strip()):
+                return {
+                    "ok": True, "session_id": session_id, "status": "completed",
+                    "message": self._model_status_message(),
+                }
             if self.orchestrator is None:
-                assert self.llm_error is not None
-                result = self.llm_error.to_dict()
-                result["session_id"] = session_id
-                return result
-            result = self.orchestrator.chat(session_id, message)
+                turn = validated_user_turn(message, self.config.conversation_max_chars)
+                result = try_local_chat(session_id, turn, self.registry, self.context, self.sessions)
+                if result is None:
+                    assert self.llm_error is not None
+                    return {**self.llm_error.to_dict(), "session_id": session_id}
+            else:
+                result = self.orchestrator.chat(session_id, message)
             with self._runtime_state_lock():
                 if self.startup_warnings:
                     result["warnings"] = list(self.startup_warnings)
                     self.startup_warnings.clear()
             return result
+
+    def _model_status_message(self) -> str:
+        state = provider_state(self.config)
+        last = state.get("last_success")
+        if last is None:
+            message = "Пока нет данных об успешном ответе LLM."
+        else:
+            stamp = time.strftime("%d.%m.%Y %H:%M:%S", time.localtime(last["at"]))
+            message = f"Последний успешный ответ LLM: {last['provider']} / {last['model']} ({stamp}, время роутера)."
+        if state.get("unavailable_since") is not None:
+            message += " Последняя попытка обращения к Z.AI завершилась ошибкой доступности."
+        return f"{message} Основной провайдер: Z.AI. Резерв: DeepSeek."
 
     def confirm(self, session_id: str, action_id: str, approve: bool) -> dict[str, Any]:
         with self._session_lock(session_id):
@@ -326,6 +353,18 @@ class AgentCore:
             "startup_warnings": startup_warnings,
         }
 
+    def cleanup(self) -> dict[str, Any]:
+        # Acquire in a fixed order, before the storage/action locks. A chat or
+        # follow-up holds one of these locks throughout its entire lifecycle.
+        with ExitStack() as stack:
+            for lock in self._session_locks:
+                stack.enter_context(lock)
+            cutoff = int(time.time()) - self.config.history_retention_days * 86400
+            history, protected_actions = self.sessions.cleanup(cutoff)
+            audit_removed = cleanup_audit(self.config.audit_path, cutoff, protected_actions)
+            backups_removed = self.backups.cleanup(self.config.backup_retention_days)
+        return {"ok": True, "removed": backups_removed, "history": history, "audit_removed": audit_removed}
+
     def debug_uci(self, package: str) -> dict[str, Any]:
         if package not in {"network", "dhcp", "firewall", "netshift", "zapret", "adguardhome", "ai-agent"}:
             raise AgentError("debug_package_denied", "UCI-пакет отсутствует в debug allowlist")
@@ -358,7 +397,7 @@ class AgentCore:
         if method == "debug_uci":
             return self.debug_uci(str(params.get("package", "")))
         if method == "cleanup_backups":
-            return {"ok": True, "removed": self.backups.cleanup(self.config.backup_retention_days)}
+            return self.cleanup()
         raise AgentError("unknown_method", f"Неизвестный метод API: {method}")
 
 

@@ -87,6 +87,8 @@ class AdapterRegressionTests(unittest.TestCase):
         calls = []
 
         class Response:
+            status_code = 200
+            is_redirect = False
             content = b"{}"
 
             @staticmethod
@@ -147,7 +149,7 @@ class ServiceHealthRegressionTests(unittest.TestCase):
     def test_telegram_active_traffic_is_working(self, clash, _selectors_mock, _dns_mock, _process_mock, _rules_mock, _firewall_mock):
         clash.return_value = {
             "connections": [{
-                "metadata": {"host": "api.telegram.org", "network": "tcp", "destinationPort": "443"},
+                "metadata": {"host": "api.telegram.org", "type": "TProxy/tproxy-in", "network": "tcp", "destinationPort": "443"},
                 "chains": ["Sweden", "main-out"],
                 "rule": "main-telegram-community-ruleset",
                 "upload": 1024,
@@ -160,6 +162,9 @@ class ServiceHealthRegressionTests(unittest.TestCase):
         self.assertEqual(result["status"], "working_traffic_observed")
         self.assertTrue(result["configured_via_netshift"])
         self.assertTrue(result["active_traffic_observed"])
+        clash.return_value["connections"][0]["metadata"]["type"] = "mixed/main-mixed-in"
+        mixed = netshift_service_health(None, {"service": "telegram"})
+        self.assertFalse(mixed["active_traffic_observed"])
         self.assertFalse(result["restart_recommended"])
 
     @patch("ai_agent.tools.service_health._firewall_interception_active", return_value=_FIREWALL_ACTIVE)
@@ -276,7 +281,7 @@ class PromptRegressionTests(unittest.TestCase):
         # cron (не через ai-agent-cli и не через procd, который сам передаёт env),
         # обязаны сами экспортировать PYTHONPATH — иначе cron роняет их с
         # ModuleNotFoundError ещё до входа в код, а последствия неотличимы от
-        # "cron не сработал" (см. ai-agent-log-monitor/ai-agent-metrics-sample).
+        # "cron не сработал" (см. ai-agent-log-monitor).
         root = Path(__file__).resolve().parents[1]
         installer = (root / "install.sh").read_text(encoding="utf-8")
         cron_lines = [line for line in installer.splitlines() if line.strip().startswith(("*", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9")) and "/usr/bin/" in line]

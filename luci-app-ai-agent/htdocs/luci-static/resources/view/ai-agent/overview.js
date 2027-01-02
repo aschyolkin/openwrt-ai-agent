@@ -135,8 +135,8 @@ return view.extend({
 		o.rmempty = false;
 
 		function validateModel(sectionId, value) {
-			if (!/^gpt:\/\/[A-Za-z0-9._~:/-]+$/.test(value || ''))
-				return _('Ожидается безопасный Yandex model URI вида gpt://folder/model/version');
+			if (!/^[A-Za-z0-9._-]+$/.test(value || ''))
+				return _('Ожидается имя модели Z.AI, например glm-5.3-flash');
 			return true;
 		}
 
@@ -171,6 +171,12 @@ return view.extend({
 		o.datatype = 'range(1,365)';
 		o.default = '30';
 		o.rmempty = false;
+
+		o = s.taboption('runtime', form.Value, 'history_retention_days', _('Хранение истории и аудита, дней'));
+		o.datatype = 'range(1,365)';
+		o.default = '30';
+		o.rmempty = false;
+		o.description = _('Срок хранения диалогов, завершённых действий, статистики LLM и аудита. Незавершённые действия и их история сохраняются.');
 
 		o = s.taboption('runtime', form.Value, 'log_monitor_interval_hours', _('Интервал анализа логов, часов'));
 		o.datatype = 'range(1,24)';

@@ -68,6 +68,7 @@ class LuciAppTests(unittest.TestCase):
             "request_timeout_seconds",
             "confirm_ttl_seconds",
             "backup_retention_days",
+            "history_retention_days",
             "max_tool_loop_iterations",
             "conversation_max_chars",
             "tool_context_max_chars",
@@ -76,9 +77,8 @@ class LuciAppTests(unittest.TestCase):
         ):
             self.assertIn("'%s'" % option, source)
         self.assertNotIn("TELEGRAM_BOT_TOKEN", source)
-        self.assertNotIn("YANDEX_AI_STUDIO_API_KEY", source)
+        self.assertNotIn("DEEPSEEK_API_KEY", source)
         self.assertNotIn("secrets_path", source)
-        self.assertIn("gpt:\\/\\/", source)
 
     def test_main_installer_installs_all_luci_runtime_files(self):
         installer = (ROOT / "install.sh").read_text()

@@ -7,7 +7,7 @@ import requests
 
 
 
-DEFAULT_TELEGRAM_PROXY = "http://10.110.112.1:2080"
+DEFAULT_TELEGRAM_PROXY = "http://10.110.112.1:2081"
 
 class TelegramError(RuntimeError):
     """Safe Bot API error; never include the bot token in its message."""

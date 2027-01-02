@@ -38,6 +38,8 @@ sync_log_monitor_cron() {
 	[ "$hours" -ge 1 ] 2>/dev/null && [ "$hours" -le 24 ] 2>/dev/null || hours=4
 	sed -i '/# ai-agent-log-monitor$/d' "$CRON"
 	echo "23 */$hours * * * /usr/bin/ai-agent-log-monitor # ai-agent-log-monitor" >> "$CRON"
+	sed -i '/# ai-agent-health-check$/d' "$CRON"
+	echo '* * * * * /usr/bin/ai-agent-health-check # ai-agent-health-check' >> "$CRON"
 	/etc/init.d/cron restart >/dev/null 2>&1 || true
 }
 
