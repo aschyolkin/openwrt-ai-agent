@@ -213,6 +213,14 @@ class ActionManager:
         backup_dir = ""
         try:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            if action["tool_name"] == "sys_package_remove" and not plan.prepared.get("version"):
+                error = {"reason": "missing_package_version"}
+                self.sessions.transition(action_id, "confirmed", "stale", error=error)
+                self._audit("stale", action_id, error)
+                return {
+                    "ok": False, "action_id": action_id, "state": "stale",
+                    "error": "state_changed", "message": "В плане нет версии пакета. Постройте план заново",
+                }
             for package in plan.uci_packages:
                 pending = self.context.uci.changes(package)
                 if pending:

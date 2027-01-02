@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
+import stat
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -10,6 +13,61 @@ from typing import Any
 from ..adapters import UCIAdapter, sha256_file
 from ..errors import AgentError
 from ..models import MutationPlan
+
+
+_CONFIG = Path("/etc/config")
+
+
+def _regular(path: Path) -> bool:
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(mode):
+        raise AgentError("invalid_backup", f"Ожидался обычный файл {path}")
+    return True
+
+
+def _snapshot(source: Path, copy: Path, key: str) -> dict[str, Any]:
+    if not _regular(source):
+        return {key: "", "sha256": "missing"}
+    info = source.stat()
+    shutil.copyfile(source, copy)
+    copy.chmod(0o600)
+    digest = sha256_file(str(copy))
+    if digest != sha256_file(str(source)):
+        raise AgentError("backup_failed", f"Файл изменился при копировании {source}")
+    return {key: copy.name, "sha256": digest, "mode": stat.S_IMODE(info.st_mode),
+            "uid": info.st_uid, "gid": info.st_gid}
+
+
+def _entries(meta: dict[str, Any]):
+    for entry in meta["uci"]:
+        package = entry["package"]
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", package):
+            raise AgentError("invalid_backup", "Недопустимое имя UCI")
+        yield entry, _CONFIG / package, "raw"
+    for entry in meta["files"]:
+        path = Path(entry["path"])
+        if not path.is_absolute() or ".." in path.parts:
+            raise AgentError("invalid_backup", "Недопустимый путь файла")
+        yield entry, path, "backup"
+
+
+def _replace(source: Path, destination: Path, entry: dict[str, Any]) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as temporary:
+        path = Path(temporary.name)
+    try:
+        shutil.copyfile(source, path)
+        if sha256_file(str(path)) != entry["sha256"]:
+            raise AgentError("invalid_backup", "Контрольная сумма копии не совпадает")
+        if "uid" in entry:
+            os.chown(path, entry["uid"], entry["gid"])
+        path.chmod(entry.get("mode", 0o600))
+        os.replace(path, destination)
+    finally:
+        path.unlink(missing_ok=True)
 
 
 class BackupStore:
@@ -32,28 +90,16 @@ class BackupStore:
             "uci": [],
         }
         for package in plan.uci_packages:
-            exported = self.uci.export(package)
-            export_name = f"{package}.export"
-            self._write_private(directory / export_name, exported)
-            raw_path = Path("/etc/config") / package
-            raw_name = f"{package}.config.bak"
-            if raw_path.is_file():
-                shutil.copy2(raw_path, directory / raw_name)
-                os.chmod(directory / raw_name, 0o600)
-                raw_hash = sha256_file(str(raw_path))
-            else:
-                raw_name = ""
-                raw_hash = "missing"
-            manifest["uci"].append({"package": package, "export": export_name, "raw": raw_name, "sha256": raw_hash})
+            entry = _snapshot(_CONFIG / package, directory / f"{package}.config.bak", "raw")
+            entry.update(package=package, export="")
+            if entry["raw"]:
+                export = directory / f"{package}.export"
+                self._write_private(export, self.uci.export(package))
+                entry.update(export=export.name, export_sha256=sha256_file(str(export)))
+            manifest["uci"].append(entry)
         for index, source in enumerate(plan.backup_files):
-            path = Path(source)
-            if not path.is_file():
-                manifest["files"].append({"path": source, "backup": "", "sha256": "missing"})
-                continue
-            backup_name = f"file-{index}.bak"
-            shutil.copy2(path, directory / backup_name)
-            os.chmod(directory / backup_name, 0o600)
-            manifest["files"].append({"path": source, "backup": backup_name, "sha256": sha256_file(source)})
+            entry = _snapshot(Path(source), directory / f"file-{index}.bak", "backup")
+            manifest["files"].append({"path": source, **entry})
         self.write_meta(str(directory), manifest)
         return str(directory)
 
@@ -67,8 +113,11 @@ class BackupStore:
 
     def read_meta(self, directory: str) -> dict[str, Any]:
         try:
-            return json.loads((Path(directory) / "meta.json").read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            meta = json.loads((Path(directory) / "meta.json").read_text(encoding="utf-8"))
+            if not isinstance(meta, dict):
+                raise ValueError
+            return meta
+        except (OSError, ValueError) as exc:
             raise AgentError("invalid_backup", f"Повреждён meta.json в {directory}") from exc
 
     def write_meta(self, directory: str, meta: dict[str, Any]) -> None:
@@ -90,27 +139,70 @@ class BackupStore:
             meta.update(extra)
         self.write_meta(directory, meta)
 
-    def restore(self, directory: str) -> dict[str, Any]:
+    def validate(self, directory: str) -> dict[str, Any]:
+        base = Path(directory)
+        if base.is_symlink() or base.resolve().parent != self.root.resolve():
+            raise AgentError("invalid_backup", "Недопустимый каталог бэкапа")
         meta = self.read_meta(directory)
+        try:
+            if not all(isinstance(meta[key], list) for key in ("files", "uci")):
+                raise ValueError
+            for entry, destination, key in _entries(meta):
+                _regular(destination)
+                if entry["sha256"] == "missing":
+                    if entry[key]:
+                        raise ValueError
+                    continue
+                if "mode" in entry and (type(entry["mode"]) is not int or not 0 <= entry["mode"] <= 0o7777):
+                    raise ValueError
+                if ("uid" in entry or "gid" in entry) and not all(
+                    type(entry[k]) is int and 0 <= entry[k] < 2**32 - 1 for k in ("uid", "gid")
+                ):
+                    raise ValueError
+                copies = [(entry[key], entry["sha256"])]
+                if key == "raw" and "export_sha256" in entry:
+                    copies.append((entry["export"], entry["export_sha256"]))
+                for name, digest in copies:
+                    path = base / name
+                    if path.name != name or not _regular(path) or sha256_file(str(path)) != digest:
+                        raise ValueError
+        except (KeyError, ValueError, TypeError, OSError) as exc:
+            raise AgentError("invalid_backup", "Повреждены данные бэкапа") from exc
+        return meta
+
+    def verify(self, directory: str) -> dict[str, bool]:
+        checks = {}
+        for entry, path, key in _entries(self.read_meta(directory)):
+            exists = _regular(path)
+            label = entry["package"] if key == "raw" else str(path)
+            if entry["sha256"] == "missing":
+                checks[f"missing_{label}"] = not exists
+                continue
+            checks[f"hash_{label}"] = exists and sha256_file(str(path)) == entry["sha256"]
+            if "mode" in entry:
+                checks[f"mode_{label}"] = exists and stat.S_IMODE(path.stat().st_mode) == entry["mode"]
+            if "uid" in entry:
+                info = path.stat() if exists else None
+                checks[f"owner_{label}"] = info is not None and (info.st_uid, info.st_gid) == (entry["uid"], entry["gid"])
+        return checks
+
+    def restore(self, directory: str) -> dict[str, Any]:
+        meta = self.validate(directory)
         restored: list[str] = []
         base = Path(directory)
-        for entry in meta.get("uci", []):
-            package = entry["package"]
-            export_text = (base / entry["export"]).read_text(encoding="utf-8")
-            self.uci.import_text(package, export_text)
-            if entry.get("raw"):
-                destination = Path("/etc/config") / package
-                shutil.copy2(base / entry["raw"], destination)
-                os.chmod(destination, 0o600)
-            restored.append(f"uci:{package}")
-        for entry in meta.get("files", []):
-            if not entry.get("backup"):
-                continue
-            destination = Path(entry["path"])
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(base / entry["backup"], destination)
-            restored.append(str(destination))
-        return {"restored": restored}
+        for entry, destination, key in _entries(meta):
+            if entry["sha256"] == "missing":
+                destination.unlink(missing_ok=True)
+            else:
+                # Older backups have no checksum for the export. Only trust the raw copy.
+                if key == "raw" and "export_sha256" in entry:
+                    self.uci.import_text(entry["package"], (base / entry["export"]).read_text(encoding="utf-8"))
+                _replace(base / entry[key], destination, entry)
+            restored.append(f"uci:{entry['package']}" if key == "raw" else str(destination))
+        checks = self.verify(directory)
+        if not all(checks.values()):
+            raise AgentError("restore_failed", "Проверка восстановления не прошла", checks)
+        return {"restored": restored, "checks": checks}
 
     def list(self, limit: int = 100) -> list[dict[str, Any]]:
         entries: list[dict[str, Any]] = []

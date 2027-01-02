@@ -8,6 +8,7 @@ import re
 import threading
 from typing import Any, Callable
 
+from . import r3s_bridge
 from .telegram import TelegramClient, TelegramError
 from .telegram_security import TelegramUpdateGuard, markdown_to_telegram_chunks
 from .telegram_state import TelegramOffsetStore
@@ -55,6 +56,7 @@ class TelegramWorker:
         allowed_chat_ids: frozenset[int],
         offset_path: str | None = None,
     ):
+        self.remote = False
         self.client = client
         self.core_request = core_request
         self.guard = TelegramUpdateGuard(allowed_chat_ids)
@@ -111,7 +113,7 @@ class TelegramWorker:
         )
 
     def _call_core(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
-        key = self._core_cache_key(method, params)
+        key = ("r3s:" if self.remote else "") + self._core_cache_key(method, params)
         pending = self._pending_core
         if (
             self._active_update_id is not None
@@ -121,7 +123,7 @@ class TelegramWorker:
             and isinstance(pending.get("response"), dict)
         ):
             return pending["response"]
-        response = self.core_request(method, params)
+        response = (r3s_bridge.request if self.remote else self.core_request)(method, params)
         if not isinstance(response, dict):
             raise TypeError("Core API response is not an object")
         if self._active_update_id is not None:
@@ -135,6 +137,11 @@ class TelegramWorker:
         return response
 
     def _send(self, chat_id: int, text: str, **kwargs: Any) -> None:
+        if self.remote:
+            text = "[R3S] " + text
+            for row in kwargs.get("reply_markup", {}).get("inline_keyboard", []):
+                for button in row:
+                    button["callback_data"] = "r3s:" + button["callback_data"]
         parts = markdown_to_telegram_chunks(text)
         sequence = self._delivery_sequence
         self._delivery_sequence += 1
@@ -223,16 +230,25 @@ class TelegramWorker:
         if not accepted:
             return reason
         assert chat_id is not None
+        self.remote = False
         if isinstance(update.get("message"), dict):
             text = update["message"].get("text")
             if not isinstance(text, str):
                 return "ignored"
+            if r3s_bridge.TARGET.search(text):
+                if r3s_bridge.OTHER.search(text):
+                    self._send(chat_id, "Укажите один роутер в запросе.")
+                    return "ambiguous"
+                self.remote = True
             response = self._request_with_typing(chat_id, "chat", {"session_id": self.guard.session_id(chat_id), "message": text})
             self._deliver(chat_id, response)
             return "message"
         callback = update.get("callback_query")
         if isinstance(callback, dict):
             data = str(callback.get("data", ""))
+            if data.startswith("r3s:"):
+                self.remote = True
+                data = data[4:]
             parts = data.split(":")
             if (
                 len(parts) != 3

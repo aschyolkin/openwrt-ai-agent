@@ -13,7 +13,7 @@ class SessionContextTests(unittest.TestCase):
             store = SessionStore(str(Path(temporary) / "sessions.sqlite"))
             session = store.ensure_session("usage")
             store.record_llm_usage(session, {
-                "model": "gpt-oss-20b", "model_route": "simple_read_only",
+                "model": "deepseek-flash", "model_route": "simple_read_only",
                 "prompt_tokens": 5842, "completion_tokens": 413, "total_tokens": 6255,
                 "cached_tokens": 1200, "tools_count": 4, "tool_calls": 1,
                 "messages_chars": 12000, "tool_schema_chars": 1800,

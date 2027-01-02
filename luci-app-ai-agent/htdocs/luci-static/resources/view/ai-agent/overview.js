@@ -135,8 +135,8 @@ return view.extend({
 		o.rmempty = false;
 
 		function validateModel(sectionId, value) {
-			if (!/^gpt:\/\/[A-Za-z0-9._~:/-]+$/.test(value || ''))
-				return _('Ожидается безопасный Yandex model URI вида gpt://folder/model/version');
+			if (!/^[A-Za-z0-9._-]+$/.test(value || ''))
+				return _('Ожидается имя модели Z.AI, например glm-5.3-flash');
 			return true;
 		}
 

@@ -14,12 +14,15 @@ rm -f \
 	/usr/bin/ai-agent-cli \
 	/usr/bin/ai-agent-maintenance \
 	/usr/bin/ai-agent-log-monitor \
+	/usr/bin/ai-agent-health-check \
 	/usr/bin/ai-agent-metrics-sample \
 	/usr/bin/ai-agent-telegram \
 	/etc/init.d/ai-agent \
 	/etc/init.d/ai-agent-telegram \
 	/var/run/ai-agent.sock \
 	/var/run/ai-agent-log-monitor.lock \
+	/var/run/ai-agent-health-check.lock \
+	/var/run/ai-agent-events.lock \
 	/var/run/ai-agent-metrics-sample.lock \
 	/var/run/ai-agent-telegram-health.json
 rm -rf /usr/lib/ai-agent
@@ -32,7 +35,7 @@ rmdir /www/luci-static/resources/view/ai-agent 2>/dev/null || true
 rm -f /tmp/luci-indexcache.*.json
 /etc/init.d/rpcd restart >/dev/null 2>&1 || true
 if [ -f /etc/crontabs/root ]; then
-	sed -i '/# ai-agent-maintenance$/d; /# ai-agent-log-monitor$/d; /# ai-agent-metrics-sample$/d' /etc/crontabs/root
+	sed -i '/# ai-agent-maintenance$/d; /# ai-agent-log-monitor$/d; /# ai-agent-health-check$/d; /# ai-agent-metrics-sample$/d' /etc/crontabs/root
 	/etc/init.d/cron restart >/dev/null 2>&1 || true
 fi
 

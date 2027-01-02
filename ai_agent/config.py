@@ -9,8 +9,12 @@ from typing import Any
 from .errors import AgentError
 
 
-DEFAULT_SIMPLE_MODEL = "gpt://b1gq9kr4q4sjlm3vradj/gpt-oss-20b/latest"
-DEFAULT_COMPLEX_MODEL = "gpt://b1gq9kr4q4sjlm3vradj/deepseek-v4-flash/latest"
+DEFAULT_SIMPLE_MODEL = "glm-5.3-flash"
+DEFAULT_COMPLEX_MODEL = "glm-5.3-flash"
+DEFAULT_API_BASE_URL = "https://api.z.ai/api/paas/v4"
+LEGACY_API_BASE_URLS = {"https://api.deepseek.com", "https://ai.api.cloud.yandex.net/v1"}
+ZAI_SECRET_KEY_NAME = "ZAI_API_KEY"
+SECRET_KEY_NAME = "DEEPSEEK_API_KEY"
 
 
 @dataclass(frozen=True)
@@ -20,7 +24,7 @@ class AgentConfig:
     simple_model_id: str = DEFAULT_SIMPLE_MODEL
     complex_model_id: str = DEFAULT_COMPLEX_MODEL
     model_routing_enabled: bool = True
-    api_base_url: str = "https://ai.api.cloud.yandex.net/v1"
+    api_base_url: str = DEFAULT_API_BASE_URL
     max_tool_loop_iterations: int = 8
     confirm_ttl_seconds: int = 300
     backup_retention_days: int = 30
@@ -35,6 +39,7 @@ class AgentConfig:
     conversation_max_chars: int = 12000
     tool_context_max_chars: int = 16000
     session_idle_ttl_seconds: int = 600
+    clash_api_url: str = ""
     victoriametrics_url: str = "http://10.110.111.2:8428"
 
     @property
@@ -58,13 +63,19 @@ class AgentConfig:
                 value = default
             return max(minimum, min(value, maximum))
 
+        base_url = str(values.get("api_base_url", cls.api_base_url)).rstrip("/")
+        if base_url in LEGACY_API_BASE_URLS:
+            values = {key: value for key, value in values.items()
+                      if key not in {"simple_model_id", "complex_model_id", "model_id"}}
+            base_url = DEFAULT_API_BASE_URL
+
         return cls(
             enabled=str(values.get("enable", values.get("enabled", "1"))).lower() not in {"0", "false", "no"},
             socket_path=str(values.get("socket_path", cls.socket_path)),
             simple_model_id=str(values.get("simple_model_id", DEFAULT_SIMPLE_MODEL)),
             complex_model_id=str(values.get("complex_model_id") or values.get("model_id") or DEFAULT_COMPLEX_MODEL),
             model_routing_enabled=str(values.get("model_routing_enabled", "1")).lower() not in {"0", "false", "no"},
-            api_base_url=str(values.get("api_base_url", cls.api_base_url)).rstrip("/"),
+            api_base_url=base_url,
             max_tool_loop_iterations=integer("max_tool_loop_iterations", 8, 1, 20),
             confirm_ttl_seconds=integer("confirm_ttl_seconds", 300, 30, 3600),
             backup_retention_days=integer("backup_retention_days", 30, 1, 365),
@@ -79,11 +90,12 @@ class AgentConfig:
             conversation_max_chars=integer("conversation_max_chars", 12000, 4000, 64000),
             tool_context_max_chars=integer("tool_context_max_chars", 16000, 4000, 32768),
             session_idle_ttl_seconds=integer("session_idle_ttl_seconds", 600, 0, 86400),
+            clash_api_url=str(values.get("clash_api_url", "")).rstrip("/"),
             victoriametrics_url=str(values.get("victoriametrics_url", cls.victoriametrics_url)).rstrip("/"),
         )
 
 
-def load_secret(path: str, key: str = "YANDEX_AI_STUDIO_API_KEY") -> str:
+def load_secret(path: str, key: str = SECRET_KEY_NAME) -> str:
     secret_path = Path(path)
     try:
         mode = stat.S_IMODE(secret_path.stat().st_mode)

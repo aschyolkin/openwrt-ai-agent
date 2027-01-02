@@ -11,6 +11,7 @@ from urllib.parse import quote
 import requests
 
 from ..adapters import sha256_file, state_hashes
+from ..config import load_secret
 from ..command import first_executable
 from ..errors import AgentError, ServiceNotReady, ValidationError
 from ..models import MutationPlan, VerificationResult
@@ -45,13 +46,33 @@ NETSHIFT_PROFILE_SECTION_TYPES = {"section"}
 
 def _clash_request(context, method: str, path: str, payload: dict[str, Any] | None = None) -> Any:
     last_error: Exception | None = None
-    for base_url in CLASH_API_CANDIDATES:
+    config = getattr(context, "config", None)
+    endpoint = getattr(config, "clash_api_url", "")
+    if endpoint and endpoint not in CLASH_API_CANDIDATES:
+        raise AgentError("invalid_clash_endpoint", "Разрешён только локальный адрес Clash API")
+    headers = {}
+    if endpoint:
         try:
-            response = context.http.request(method, base_url + path, json=payload, timeout=(3, 10))
+            headers["Authorization"] = "Bearer " + load_secret(config.secrets_path, "CLASH_API_SECRET")
+        except AgentError as exc:
+            if exc.code != "missing_api_key":
+                raise
+    for base_url in ((endpoint,) if endpoint else CLASH_API_CANDIDATES):
+        try:
+            response = context.http.request(method, base_url + path, json=payload, timeout=(3, 10),
+                                            headers=headers, allow_redirects=False)
+            if response.status_code in (401, 403):
+                raise AgentError("clash_auth_failed", "Clash API отклонил авторизацию")
             response.raise_for_status()
+            if response.is_redirect:
+                raise AgentError("clash_redirect", "Неожиданное перенаправление Clash API")
             return response.json() if response.content else {}
-        except (requests.RequestException, ValueError) as exc:
+        except ValueError as exc:
+            raise AgentError("invalid_clash_response", "Некорректный ответ Clash API") from exc
+        except requests.RequestException as exc:
             last_error = exc
+            if method != "GET" and not isinstance(exc, requests.ConnectionError):
+                break
     raise ServiceNotReady("sing-box", "Clash API sing-box пока недоступен") from last_error
 
 
@@ -123,15 +144,32 @@ def netshift_config_show(context, arguments: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def direct_bindings() -> dict[str, str]:
+    """Only expose interface bindings from the generated configuration."""
+    try:
+        config = json.loads(Path("/etc/sing-box/config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    outbounds = config.get("outbounds") if isinstance(config, dict) else None
+    if not isinstance(outbounds, list):
+        return {}
+    return {
+        entry["tag"]: entry["bind_interface"] for entry in outbounds
+        if isinstance(entry, dict) and entry.get("type") == "direct"
+        and isinstance(entry.get("tag"), str) and isinstance(entry.get("bind_interface"), str)
+    }
+
+
 @tool(
     name="singbox_active_proxies",
-    description="Показать активные Selector-группы и названия доступных нод через локальный Clash API.",
+    description="Показать привязки Direct к интерфейсам, активные Selector-группы и названия доступных нод через локальный Clash API.",
     parameters={"type": "object", "properties": {}, "additionalProperties": False},
     network_side_effect="localhost_api_read",
 )
 def singbox_active_proxies(context, arguments: dict[str, Any]) -> dict[str, Any]:
     selectors = _selectors(context)
     return {
+        "configured_direct_interfaces": direct_bindings(),
         "selectors": [
             {"name": name, "active": data.get("now"), "options": list(data.get("all", []))[:100]}
             for name, data in sorted(selectors.items())

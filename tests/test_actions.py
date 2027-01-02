@@ -15,6 +15,7 @@ from ai_agent.registry import ExecClass, ToolRegistry, tool
 from ai_agent.safety.actions import ActionManager
 from ai_agent.safety.backup import BackupStore
 from ai_agent.storage.sessions import SessionStore
+from ai_agent.tools.packages import sys_package_remove
 
 
 class FakeUCI:
@@ -95,6 +96,27 @@ class ActionTests(unittest.TestCase):
         result = self.manager.confirm(self.session, pending["action_id"], True)
         self.assertEqual(result["state"], "stale")
         self.assertEqual(self.target.read_text(encoding="utf-8"), "foreign\n")
+
+    def test_legacy_package_remove_requires_new_plan_before_backup_or_apply(self):
+        spec = self.registry.register(sys_package_remove)
+        plan = MutationPlan(
+            "remove example", "- example", [], {},
+            prepared={"package": "example", "manager": "apk", "previously_installed": True},
+            rollback_data={"operation": "apk add", "package": "example"},
+        )
+        self.sessions.create_action(
+            "legacy", self.session, spec.name, {"package": "example"}, plan.to_dict(), 300,
+        )
+        with patch.object(spec, "applier") as apply:
+            result = self.manager.confirm(self.session, "legacy", True)
+            apply.assert_not_called()
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["state"], "stale")
+        self.assertIn("постройте план заново", result["message"].lower())
+        self.assertEqual(self.sessions.get_action("legacy")["state"], "stale")
+        self.assertIsNone(self.sessions.active_action())
+        self.assertEqual(self.backups.list(), [])
 
     def test_failed_verifier_requires_confirmed_rollback(self):
         self.context.verifier_ok = False

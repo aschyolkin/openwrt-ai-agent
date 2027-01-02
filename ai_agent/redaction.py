@@ -14,16 +14,22 @@ VLESS = re.compile(r"(?i)vless://[^\s]+")
 # can contain it even when application-level error messages are deliberately
 # generic. Match the token both standalone and inside /bot<token>/ URLs.
 TELEGRAM_BOT_TOKEN = re.compile(r"(?<![A-Za-z0-9_-])(?:bot)?\d{6,12}:[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])", re.I)
-# Current Yandex AI Studio API keys use the AQVN prefix. This is defence in
-# depth for logs where the value may appear without an `api_key=` label.
-YANDEX_API_KEY = re.compile(r"(?<![A-Za-z0-9_-])AQVN[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])")
+# DeepSeek API keys use the sk- prefix. This is defence in depth for logs
+# where the value may appear without an `api_key=` label.
+DEEPSEEK_API_KEY = re.compile(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9]{24,}(?![A-Za-z0-9_-])")
 IPV4 = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])")
 DOMAIN = re.compile(r"(?<![@\w.-])(?:[a-zA-Z0-9-]{1,63}\.)+[a-zA-Z]{2,63}(?![\w.-])")
+# Only the syslog header is exempt. The same text in the body may be a domain.
+SYSLOG_HEADER = re.compile(
+    r"^[A-Za-z]{3} [A-Za-z]{3}\s+\d{1,2} \d\d:\d\d:\d\d (?:\d{4} )?"
+    r"(?:kern|user|mail|daemon|authpriv|auth|cron|syslog|lpr|news|uucp|ftp|local[0-7])"
+    r"\.(?:emerg|alert|crit|err|warning|warn|notice|info|debug)\s"
+)
 
 
 def redact_text(text: str) -> str:
     text = TELEGRAM_BOT_TOKEN.sub("***redacted-telegram-token***", text)
-    text = YANDEX_API_KEY.sub("***redacted-yandex-key***", text)
+    text = DEEPSEEK_API_KEY.sub("***redacted-deepseek-key***", text)
     text = BEARER.sub(r"\1***redacted***", text)
     text = ASSIGNMENT.sub(lambda m: f"{m.group(1)}=***redacted***", text)
     text = UUID.sub("***redacted-uuid***", text)
@@ -67,5 +73,9 @@ def redact_log_network_data(text: str, allow_ips: set[str] | None = None, allow_
     allow_domains = allow_domains or {"localhost"}
     text = redact_text(text)
     text = IPV4.sub(lambda m: m.group(0) if m.group(0) in allow_ips else "***redacted-ip***", text)
-    text = DOMAIN.sub(lambda m: m.group(0) if m.group(0).lower() in allow_domains else "***redacted-domain***", text)
-    return text
+    header = SYSLOG_HEADER.match(text)
+    start = header.end() if header else 0
+    return text[:start] + DOMAIN.sub(
+        lambda m: m.group(0) if m.group(0).lower() in allow_domains else "***redacted-domain***",
+        text[start:],
+    )

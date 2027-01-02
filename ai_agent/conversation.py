@@ -45,6 +45,13 @@ def bounded_history(messages: list[dict[str, Any]], max_chars: int) -> list[dict
     recent = recent_messages(messages, max_chars - summary_size)
     result = summaries + [dict(item) for item in recent]
     size = encoded_size(result)
+    # Preserve tool arguments and output before optional reasoning from prior calls.
+    for item in result:
+        if size <= max_chars:
+            break
+        if item.get("role") == "assistant" and item.get("reasoning_content"):
+            size -= encoded_size(item["reasoning_content"]) - 2
+            item["reasoning_content"] = ""
     # Keep newer evidence in preference to old summaries and old result bodies.
     candidates = [item for item in result if item.get("role") == "system"]
     candidates += [item for item in result if item.get("role") not in {"system", "user"}]

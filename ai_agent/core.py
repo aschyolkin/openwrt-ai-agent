@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import threading
 import time
 import sqlite3
@@ -14,10 +15,11 @@ import requests
 
 from .adapters import UBusAdapter, UCIAdapter, load_agent_config
 from .command import CommandRunner
-from .config import AgentConfig, ensure_private_directory, load_env_file, load_secret
+from .config import AgentConfig, ensure_private_directory, load_env_file
 from .context import ToolContext
 from .errors import AgentError
-from .llm_client import LLMClient, Orchestrator
+from .llm_client import Orchestrator, try_local_chat, validated_user_turn
+from .llm_provider import make_llm_client, provider_state
 from .model_router import ModelRouter
 from .redaction import sanitize
 from .registry import ToolRegistry
@@ -39,6 +41,15 @@ LOG = logging.getLogger("ai-agent")
 # the chain cannot run away on its own; this cap only stops a model that keeps
 # proposing the same step forever.
 FOLLOW_UP_CHAIN_LIMIT = 8
+
+
+MODEL_STATUS_QUESTION = re.compile(
+    r"(?:/model|(?:(?:скажи|покажи)\s*,?\s+)?"
+    r"(?:кака(?:я|ю)|как(?:ой|ую|ая))\s+(?:[\w-]+\s+){0,3}"
+    r"(?:llm|модель|языковая модель)(?:\s+[\w-]+){0,5}|"
+    r"на какой (?:llm|модели) ты (?:сейчас )?работаешь)[\s?.!]*",
+    re.IGNORECASE,
+)
 
 
 class AgentCore:
@@ -77,16 +88,9 @@ class AgentCore:
         self.orchestrator: Orchestrator | None = None
         self.llm_error: AgentError | None = None
         try:
-            api_key = load_secret(self.config.secrets_path)
             prompt = self._load_prompt()
-            complex_client = LLMClient(
-                self.config.api_base_url, api_key, self.config.complex_model_id,
-                self.config.request_timeout_seconds, self.http,
-            )
-            simple_client = LLMClient(
-                self.config.api_base_url, api_key, self.config.simple_model_id,
-                self.config.request_timeout_seconds, self.http,
-            )
+            complex_client = make_llm_client(self.config, self.config.complex_model_id, self.http)
+            simple_client = make_llm_client(self.config, self.config.simple_model_id, self.http)
             router = ModelRouter(simple_client, complex_client) if self.config.model_routing_enabled else None
             self.orchestrator = Orchestrator(
                 complex_client, self.registry, self.actions, self.sessions, self.context,
@@ -113,17 +117,36 @@ class AgentCore:
     def chat(self, session_id: str | None, message: str) -> dict[str, Any]:
         session_id = self.sessions.ensure_session(session_id)
         with self._session_lock(session_id):
+            if isinstance(message, str) and MODEL_STATUS_QUESTION.fullmatch(message.strip()):
+                return {
+                    "ok": True, "session_id": session_id, "status": "completed",
+                    "message": self._model_status_message(),
+                }
             if self.orchestrator is None:
-                assert self.llm_error is not None
-                result = self.llm_error.to_dict()
-                result["session_id"] = session_id
-                return result
-            result = self.orchestrator.chat(session_id, message)
+                turn = validated_user_turn(message, self.config.conversation_max_chars)
+                result = try_local_chat(session_id, turn, self.registry, self.context, self.sessions)
+                if result is None:
+                    assert self.llm_error is not None
+                    return {**self.llm_error.to_dict(), "session_id": session_id}
+            else:
+                result = self.orchestrator.chat(session_id, message)
             with self._runtime_state_lock():
                 if self.startup_warnings:
                     result["warnings"] = list(self.startup_warnings)
                     self.startup_warnings.clear()
             return result
+
+    def _model_status_message(self) -> str:
+        state = provider_state(self.config)
+        last = state.get("last_success")
+        if last is None:
+            message = "Пока нет данных об успешном ответе LLM."
+        else:
+            stamp = time.strftime("%d.%m.%Y %H:%M:%S", time.localtime(last["at"]))
+            message = f"Последний успешный ответ LLM: {last['provider']} / {last['model']} ({stamp}, время роутера)."
+        if state.get("unavailable_since") is not None:
+            message += " Последняя попытка обращения к Z.AI завершилась ошибкой доступности."
+        return f"{message} Основной провайдер: Z.AI. Резерв: DeepSeek."
 
     def confirm(self, session_id: str, action_id: str, approve: bool) -> dict[str, Any]:
         with self._session_lock(session_id):

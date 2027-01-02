@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-import re
 from pathlib import Path
 from typing import Any
 
-from ..adapters import sha256_file, state_hashes
-from ..errors import AgentError, ValidationError
+from ..adapters import state_hashes
+from ..errors import ValidationError
 from ..models import MutationPlan, VerificationResult
 from ..registry import ExecClass, tool
 from .common import process_running, service_action, service_status
@@ -36,18 +35,17 @@ def _backup_restore_apply(context, plan: MutationPlan) -> dict[str, Any]:
 
 
 def _backup_restore_verify(context, plan: MutationPlan) -> VerificationResult:
-    checks: dict[str, Any] = {}
+    return _verify_restore(context, plan, plan.prepared["source_directory"])
+
+
+def _verify_restore(context, plan: MutationPlan, directory: str) -> VerificationResult:
+    checks = context.backups.verify(directory)
     for service in plan.services:
         checks[f"service_{service}"] = service_status(context, service)["running"]
     if "netshift" in plan.services:
         checks["singbox_process"] = process_running("sing-box")
     if "zapret" in plan.services:
         checks["nfqws_process"] = process_running("nfqws")
-    source_meta = context.backups.read_meta(plan.prepared["source_directory"])
-    for entry in source_meta.get("uci", []):
-        if entry.get("sha256") and entry["sha256"] != "missing":
-            path = f"/etc/config/{entry['package']}"
-            checks[f"hash_{entry['package']}"] = Path(path).is_file() and sha256_file(path) == entry["sha256"]
     ok = all(bool(value) for value in checks.values()) if checks else True
     return VerificationResult(ok, checks, "Бэкап восстановлен и сервисы проверены" if ok else "Восстановление требует ручной проверки")
 
@@ -55,9 +53,7 @@ def _backup_restore_verify(context, plan: MutationPlan) -> VerificationResult:
 def _backup_restore_rollback(context, plan: MutationPlan, backup_dir: str) -> VerificationResult:
     context.backups.restore(backup_dir)
     _restart_services(context, plan.services)
-    checks = {f"service_{service}": service_status(context, service)["running"] for service in plan.services}
-    ok = all(checks.values()) if checks else True
-    return VerificationResult(ok, checks, "Состояние до восстановления бэкапа возвращено")
+    return _verify_restore(context, plan, backup_dir)
 
 
 @tool(
@@ -81,14 +77,17 @@ def backup_restore(context, arguments: dict[str, Any]) -> MutationPlan:
     root = Path(context.backups.root).resolve()
     if source.parent != root or not source.is_dir():
         raise ValidationError("Бэкап не найден", {"backup": name})
-    meta = context.backups.read_meta(str(source))
+    meta = context.backups.validate(str(source))
     packages = [entry["package"] for entry in meta.get("uci", [])]
     files = [entry["path"] for entry in meta.get("files", []) if entry.get("path")]
     targets = [f"file:/etc/config/{package}" for package in packages] + [f"file:{path}" for path in files]
+    targets.append(f"file:{source / 'meta.json'}")
     services = _services_for_tool(str(meta.get("tool_name", "")))
     diff_lines = [f"restore backup: {name}", f"source action: {meta.get('action_id')}"]
-    diff_lines.extend(f"restore UCI package: {package}" for package in packages)
-    diff_lines.extend(f"restore file: {path}" for path in files)
+    for entry in meta["uci"] + meta["files"]:
+        operation = "delete" if entry["sha256"] == "missing" else "restore"
+        target = f"UCI package: {entry['package']}" if "package" in entry else f"file: {entry['path']}"
+        diff_lines.append(f"{operation} {target}")
     diff_lines.extend(f"restart/reload service: {service}" for service in services)
     return MutationPlan(
         summary=f"Восстановить бэкап {name}", diff="\n".join(diff_lines),

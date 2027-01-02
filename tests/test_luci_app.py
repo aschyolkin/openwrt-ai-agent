@@ -77,9 +77,8 @@ class LuciAppTests(unittest.TestCase):
         ):
             self.assertIn("'%s'" % option, source)
         self.assertNotIn("TELEGRAM_BOT_TOKEN", source)
-        self.assertNotIn("YANDEX_AI_STUDIO_API_KEY", source)
+        self.assertNotIn("DEEPSEEK_API_KEY", source)
         self.assertNotIn("secrets_path", source)
-        self.assertIn("gpt:\\/\\/", source)
 
     def test_main_installer_installs_all_luci_runtime_files(self):
         installer = (ROOT / "install.sh").read_text()

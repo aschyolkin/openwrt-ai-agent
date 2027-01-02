@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -9,6 +10,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from .monitor_state import load_state, save_state
 from .redaction import redact_log_network_data
 
 
@@ -23,6 +25,11 @@ CRITICAL = re.compile(
     r"read-only file system|filesystem.*corrupt|I/O error|watchdog.*reset)\b",
     re.IGNORECASE,
 )
+# Тихие часы (локальное время роутера, MSK): отложен только анализ через LLM.
+QUIET_START = (0, 0)
+QUIET_END = (7, 30)
+
+
 EXPECTED_NOISE = re.compile(
     # `ai-agent[123]: INFO ...` — the agent's own informational output. busybox
     # syslog files anything a daemon writes to stderr under `daemon.err`, so
@@ -38,7 +45,7 @@ CJK_TEXT = re.compile(r"[㐀-䶿一-鿿豈-﫿]")
 NETSHIFT_STOP = re.compile(r"netshift:.*(?:Stopped sing-box health monitor|Stop sing-box)", re.IGNORECASE)
 NETSHIFT_START = re.compile(r"netshift:.*Started sing-box health monitor", re.IGNORECASE)
 MAINTENANCE_TRANSIENT = re.compile(
-    r"(?:AdGuardHome.*exchange failed upstream=127\.0\.0\.42:53.*connection refused|"
+    r"(?:AdGuardHome.*exchange failed upstream=(?:127\.0\.0\.42|local-sing-box):53.*connection refused|"
     r"ai-agent-telegram.*Telegram polling failed)",
     re.IGNORECASE,
 )
@@ -56,6 +63,32 @@ MALFORMED_DNS = re.compile(
     r")",
     re.IGNORECASE,
 )
+DNS_ERRORS = {
+    "bad_rdata": "bad rdata",
+    "buffer_too_small": "buffer size too small",
+    "unexpected_eof": "unexpected eof",
+}
+# One timestamped summary per collection, with no DNS packet text or addresses.
+DNS_SUMMARY = re.compile(
+    r"^.{19} @dns (?P<first>.{19}) (?P<total>\d+) (?P<bad_rdata>\d+) "
+    r"(?P<buffer_too_small>\d+) (?P<unexpected_eof>\d+) (?P<at_last>\d+)$"
+)
+SERVICE_FAILURE = re.compile(
+    r"^.{19} (?:\d{4} )?\S+ (?:\(\d+\) )?"
+    r"(ai-agent(?:-telegram)?|adguardhome|sing-box)(?:\[\d+\])?"
+    r"(?: failed\b|:?\s+(?:(?:process|service) )?(?:failed to start|not running|stopped|exited)\b)",
+    re.IGNORECASE,
+)
+SERVICE_STATES = {
+    "ai-agent": ("ai_agent", "ready"),
+    "ai-agent-telegram": ("telegram", "running"),
+    "adguardhome": ("adguardhome", "running"),
+    "sing-box": ("sing_box", "running"),
+}
+
+
+def in_quiet_hours(now: datetime) -> bool:
+    return QUIET_START <= (now.hour, now.minute) < QUIET_END
 
 
 def _line_hash(line: str) -> str:
@@ -86,6 +119,16 @@ def suspicious_lines(lines: list[str], maximum: int = 240) -> list[str]:
     selected = [redact_log_network_data(line) for line in lines if SUSPICIOUS.search(line) and not EXPECTED_NOISE.search(line)]
     return selected[-maximum:]
 
+
+def _dns_counts(lines: list[str]) -> dict[str, int]:
+    counts = dict.fromkeys(DNS_ERRORS, 0)
+    for line in lines:
+        text = line.lower()
+        for key, phrase in DNS_ERRORS.items():
+            counts[key] += phrase in text
+    return counts
+
+
 def _maintenance_windows(lines: list[str], now: datetime) -> list[tuple[datetime, datetime]]:
     windows: list[tuple[datetime, datetime]] = []
     stopped_at: datetime | None = None
@@ -102,47 +145,172 @@ def _maintenance_windows(lines: list[str], now: datetime) -> list[tuple[datetime
     return windows
 
 
-def prepare_candidates(lines: list[str], now: datetime, maximum: int = 120) -> tuple[list[str], dict[str, Any]]:
+def prepare_candidates(
+    lines: list[str], now: datetime, maximum: int = 120, *, window_lines: list[str] | None = None,
+) -> tuple[list[str], dict[str, Any]]:
     """Remove correlated maintenance noise and aggregate repeated malformed DNS input."""
-    windows = _maintenance_windows(lines, now)
+    # A stop marker may precede the previous run's cursor.
+    windows = _maintenance_windows(lines if window_lines is None else window_lines, now)
     selected: list[str] = []
-    malformed: list[str] = []
+    malformed = []
+    summaries = []
     suppressed = 0
     for line in lines:
-        if not SUSPICIOUS.search(line) or EXPECTED_NOISE.search(line):
+        summary = DNS_SUMMARY.fullmatch(line)
+        if summary:
+            summaries.append(summary)
+            continue
+        if EXPECTED_NOISE.search(line):
+            continue
+        if MALFORMED_DNS.search(line):
+            malformed.append(line)
+            continue
+        if not (SUSPICIOUS.search(line) or CRITICAL.search(line)):
             continue
         stamp = _parse_log_time(line, now)
         in_maintenance = stamp is not None and any(start <= stamp <= end for start, end in windows)
         if in_maintenance and MAINTENANCE_TRANSIENT.search(line):
             suppressed += 1
             continue
-        if MALFORMED_DNS.search(line):
-            malformed.append(line)
-            continue
         selected.append(redact_log_network_data(line))
 
     metadata: dict[str, Any] = {
         "maintenance_windows": len(windows),
         "maintenance_suppressed": suppressed,
-        "malformed_dns": len(malformed),
+        "malformed_dns": len(malformed) + sum(int(item["total"]) for item in summaries),
     }
-    if malformed:
-        bad_rdata = sum("bad rdata" in line.lower() for line in malformed)
-        small_buffer = sum("buffer size too small" in line.lower() for line in malformed)
-        unexpected_eof = sum("unexpected eof" in line.lower() for line in malformed)
-        first = _parse_log_time(malformed[0], now)
-        last = _parse_log_time(malformed[-1], now)
-        metadata["malformed_dns_types"] = {
-            "bad_rdata": bad_rdata,
-            "buffer_too_small": small_buffer,
-            "unexpected_eof": unexpected_eof,
-        }
+    if malformed or summaries:
+        counts = _dns_counts(malformed)
+        for item in summaries:
+            for key in counts:
+                counts[key] += int(item[key])
+        stamps = [_parse_log_time(line, now) for line in malformed]
+        for item in summaries:
+            stamps.extend((_parse_log_time(item["first"], now), _parse_log_time(item[0], now)))
+        known = [stamp for stamp in stamps if stamp is not None]
+        first, last = (min(known), max(known)) if known else (None, None)
+        metadata["malformed_dns_types"] = counts
         # Deliberately not appended to `selected`: the counts stay in metadata
         # (visible in the run result and cron log) but never reach the LLM or an
         # alert, so a noisy client cannot wake the user up.
         metadata["malformed_dns_first"] = first.isoformat(timespec="seconds") if first else "unknown"
         metadata["malformed_dns_last"] = last.isoformat(timespec="seconds") if last else "unknown"
-    return selected[-maximum:], metadata
+    return _event_tail(selected, maximum), metadata
+
+
+EVENT_BUFFER = Path("/var/run/ai-agent-events.json")
+
+
+def _dns_summary(lines: list[str], entries: list[str], now: datetime) -> str | None:
+    # logread overlaps previous samples. Count repeated packets within a second
+    # but don't count that second again at the next poll.
+    previous = next((m for line in reversed(entries) if (m := DNS_SUMMARY.fullmatch(line))), None)
+    last = _parse_log_time(previous[0], now) if previous else None
+    skip = int(previous["at_last"]) if previous else 0
+    fresh = []
+    at_last = 0
+    for line in lines:
+        stamp = _parse_log_time(line, now)
+        if stamp is None or (last and stamp < last):
+            continue
+        if stamp != last:
+            last, at_last, skip = stamp, 0, 0
+        at_last += 1
+        if at_last > skip:
+            fresh.append(line)
+    if not fresh:
+        return None
+    counts = _dns_counts(fresh)
+    return (f"{fresh[-1][:19]} @dns {fresh[0][:19]} {len(fresh)} {counts['bad_rdata']} "
+            f"{counts['buffer_too_small']} {counts['unexpected_eof']} {at_last}")
+
+
+def _buffer_line(line: str) -> str:
+    # Keep only the local upstream distinguishable for later maintenance filtering.
+    if MAINTENANCE_TRANSIENT.search(line):
+        line = line.replace("upstream=127.0.0.42:53", "upstream=local-sing-box:53")
+    return redact_log_network_data(line)[:512]
+
+
+def _event_tail(lines: list[str], limit: int) -> list[str]:
+    """Reserve up to a quarter of the window for hard failures, in log order."""
+    if len(lines) <= limit:
+        return lines
+    critical = [index for index, line in enumerate(lines) if CRITICAL.search(line)]
+    keep = set(critical[-max(1, limit // 4):])
+    for index in range(len(lines) - 1, -1, -1):
+        if len(keep) == limit:
+            break
+        keep.add(index)
+    return [lines[index] for index in sorted(keep)]
+
+
+def buffered_events(lines, now, *, save=False, path=EVENT_BUFFER):
+    """Serialize the two collectors so the monitor cursor always refers to a saved batch."""
+    if not save:
+        return _merge_events(lines, now, path, save=False)
+    with path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _merge_events(lines, now, path, save=True)
+
+
+def _merge_events(lines, now, path, *, save):
+    try:
+        entries = json.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        entries = []
+    if not isinstance(entries, list):
+        entries = []
+    entries = [line for line in entries if isinstance(line, str)]
+    selected = []
+    malformed = []
+    for line in lines:
+        if EXPECTED_NOISE.search(line):
+            continue
+        if MALFORMED_DNS.search(line):
+            malformed.append(line)
+        elif SUSPICIOUS.search(line) or CRITICAL.search(line) or NETSHIFT_STOP.search(line) or NETSHIFT_START.search(line):
+            selected.append(_buffer_line(line))
+    # A full logread may still contain older lines evicted by the size limit.
+    # Only append the suffix following the most recent retained event.
+    previous = next((line for line in reversed(entries) if not DNS_SUMMARY.fullmatch(line)), None)
+    if previous is not None and previous in selected:
+        selected = selected[selected.index(previous) + 1:]
+    if malformed and (summary := _dns_summary(malformed, entries, now)):
+        selected.append(summary)
+    merged = dict.fromkeys(entries + selected)
+    cutoff = now - timedelta(hours=24)
+    recent = [line for line in merged if (stamp := _parse_log_time(line, now)) and stamp >= cutoff]
+    result = _event_tail(recent, 512)
+    if save and result != entries:
+        temp = path.with_suffix(".tmp")
+        with open(temp, "w", encoding="utf-8") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            json.dump(result, handle, ensure_ascii=False)
+        temp.replace(path)
+    return result
+
+
+def group_events(lines):
+    groups = {}
+    for line in lines:
+        key = re.sub(r"\[\d+\]", "", line[24:])
+        first, _, count = groups.get(key, (line[:24], line, 0))
+        groups[key] = (first, line, count + 1)
+    return [line if count == 1 else f"{line} (x{count}, первое {first.strip()})"
+            for first, line, count in groups.values()]
+
+
+def _services_recovered(candidates: list[str], current_state: dict[str, Any]) -> bool:
+    # procd can confirm a process restart, but cannot clear an unrelated incident.
+    for line in candidates:
+        failure = SERVICE_FAILURE.match(line)
+        if not failure or CRITICAL.search(line):
+            return False
+        key, expected = SERVICE_STATES[failure[1].casefold()]
+        if current_state.get(key) != expected:
+            return False
+    return bool(candidates)
 
 
 class LogMonitor:
@@ -151,20 +319,6 @@ class LogMonitor:
         self.telegram_client = telegram_client
         self.chat_ids = chat_ids
         self.state_path = Path(state_path)
-
-    def _load_state(self) -> dict[str, Any]:
-        try:
-            data = json.loads(self.state_path.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
-        except (OSError, ValueError):
-            return {}
-
-    def _save_state(self, state: dict[str, Any]) -> None:
-        self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.state_path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
-        os.chmod(temporary, 0o600)
-        temporary.replace(self.state_path)
 
     def _analysis(self, candidates: list[str], current_state: dict[str, Any]) -> dict[str, Any]:
         system = (
@@ -175,15 +329,17 @@ class LogMonitor:
             "Верни только JSON: "
             '{"severity":"none|warning|critical","title":"...","summary":"...",'
             '"evidence":["..."],"recommended_actions":["..."]}. '
-            "Алерт (severity != none) шлётся пользователю, только если проблема реально критична "
-            "и может привести к серьёзным последствиям: важный сервис сейчас не работает или "
-            "деградирует, kernel/OOM/filesystem/hardware сигнатура, потеря данных, "
-            "security-инцидент. Единичные протокольные аномалии одного клиента (например "
-            "malformed/некорректный запрос на входящий порт), разовые timeout, cosmetic-ошибки "
-            "конфигурации сервисов (например procd не нашёл необязательный hook) и уже "
-            "завершившееся плановое обслуживание — это НЕ критично, для них верни severity=none. "
-            "Warning используй только для проблем, которые пока не критичны, но с высокой "
-            "вероятностью перерастут в критичные без вмешательства. Не советуй обновление или "
+            "Пользователь получает ТОЛЬКО критичные алерты, всё остальное — severity=none. "
+            "severity=critical допустим исключительно в четырёх случаях: "
+            "1) попытка взлома/несанкционированного доступа (многократные неудачные входы, "
+            "перебор паролей, подозрительные подключения к SSH/LuCI/боту); "
+            "2) VPN/WireGuard/AmneziaWG-тоннель недоступен дольше 5 минут; "
+            "3) перегрев роутера (thermal, throttling); "
+            "4) выход из строя накопителя (I/O error, mmc/ext4/f2fs ошибки, read-only файловая "
+            "система, повреждение ФС). "
+            "Сетевые таймауты, сбои DNS, обрывы соединений, ошибки сервисов, единичные аномалии, "
+            "разовые timeout, плановое обслуживание, предупреждения «на будущее» — это НЕ критично: "
+            "severity=none. Значение warning не используй вообще. Не советуй обновление или "
             "изменение буферов без прямого доказательства. Ограничения: title до 70 символов, "
             "summary до 220, не более двух evidence и двух recommended_actions по 140 символов. "
             "Пиши просто и кратко по-русски."
@@ -224,9 +380,14 @@ class LogMonitor:
     def run(self, lines: list[str], now: datetime | None = None, current_state: dict[str, Any] | None = None) -> dict[str, Any]:
         now = now or datetime.now()
         current_state = current_state or {}
-        state = self._load_state()
-        new_lines = recent_or_new_lines(lines, state, now)
-        candidates, candidate_meta = prepare_candidates(new_lines, now)
+        if in_quiet_hours(now):
+            # Курсор и состояние не трогаем: строки за ночь разберёт первый запуск
+            # после 07:30, но уведомит он только о критичном.
+            return {"skipped": "quiet_hours", "alerted": False}
+        state = load_state(self.state_path)
+        new_lines = recent_or_new_lines(lines, state, now, hours=24 if state.get("last_run_epoch") else 4)
+        candidates, candidate_meta = prepare_candidates(new_lines, now, maximum=512, window_lines=lines)
+        candidates = _event_tail(group_events(candidates), 120)
         result: dict[str, Any] = {
             "new_lines": len(new_lines),
             "candidates": len(candidates),
@@ -249,22 +410,14 @@ class LogMonitor:
                 else:
                     result["analysis_error"] = True
 
-        hard_critical = any(CRITICAL.search(line) for line in candidates)
-        expected_states = {
-            "ai_agent": "ready",
-            "telegram": "running",
-            "adguardhome": "running",
-            "sing_box": "running",
-        }
-        observed_states = [current_state.get(key) == value for key, value in expected_states.items() if key in current_state]
-        healthy_now = bool(observed_states) and all(observed_states)
-        if analysis.get("severity") == "critical" and healthy_now and not hard_critical:
-            analysis["severity"] = "warning"
-            analysis["title"] = "Восстановлено: " + str(analysis.get("title") or "ошибки в логах")
-            result["downgraded_recovered"] = True
+        if analysis.get("severity") == "critical" and _services_recovered(candidates, current_state):
+            analysis["severity"] = "none"
+            result["suppressed_recovered"] = True
 
         run_epoch = int(now.timestamp())
-        if analysis.get("severity") in {"warning", "critical"}:
+        if analysis.get("severity") == "warning":
+            result["suppressed_warning"] = True
+        if analysis.get("severity") == "critical":
             alert = self._format_alert(analysis)
             alert_key = str(analysis.get("_dedupe_key") or _line_hash(alert))
             dedupe_seconds = int(analysis.get("_dedupe_seconds") or 0)
@@ -283,7 +436,7 @@ class LogMonitor:
         if lines:
             state["last_line_hash"] = _line_hash(lines[-1])
         state["last_run_epoch"] = run_epoch
-        self._save_state(state)
+        save_state(self.state_path, state)
         result["severity"] = analysis.get("severity", "none")
         return result
 
